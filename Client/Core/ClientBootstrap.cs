@@ -260,6 +260,7 @@ namespace DedicatedServerMod.Client.Core
                 Patches.PolicePatches.Initialize();
                 Patches.GhostHostUiPatches.Initialize();
                 Patches.PauseMenuPatches.Initialize();
+                Patches.DeathScreenPatches.Initialize();
                 Patches.MessagingPatches.Initialize();
                 Patches.LoadingScreenPatches.Initialize();
                 Patches.VehicleHudPatches.Initialize();
