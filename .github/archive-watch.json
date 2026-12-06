@@ -1,13 +1,69 @@
 {
   "repository": "k073l/s1-codearchiver",
+  "archive_root": "ScheduleOne-stripped",
+  "game_namespace": "ScheduleOne",
+  "il2cpp_prefix": "Il2Cpp",
   "branches": {
     "alternate": "314b7e2f97c134e1abbbfdbc4d8bd2af2e76be6e",
     "alternate-beta": "9011807297d284945b69c98e188da6982428f42c"
   },
-  "watched_paths": {
-    "ScheduleOne-stripped/UI/ConsoleUI.cs": "Console opening, closing, reopening, focus and command history",
-    "ScheduleOne-stripped/GameInput.cs": "Console input action, typing state and session boundaries",
-    "ScheduleOne-stripped/UI/PauseMenu.cs": "Paused console input and native co-op behavior",
-    "ScheduleOne-stripped/PlayerScripts/Player.cs": "Player readiness and permission snapshot identity"
-  }
+  "mod_sources": [
+    "API",
+    "Client",
+    "Server",
+    "Shared",
+    "Utils"
+  ],
+  "labels": [
+    "game-update"
+  ],
+  "breaking_label": "game-update: breaking",
+  "focus_areas": [
+    {
+      "name": "Console and input",
+      "paths": [
+        "ScheduleOne-stripped/Console.cs",
+        "ScheduleOne-stripped/UI/ConsoleUI.cs",
+        "ScheduleOne-stripped/GameInput.cs",
+        "ScheduleOne-stripped/UI/PauseMenu.cs"
+      ],
+      "notes": "Console opening, closing, focus, command history, typing state and paused input; server command authorization depends on these.",
+      "checks": [
+        "On both runtimes, exercise the real input action with a custom `console.open` group: open, close, reopen, pause, revoke access, denied reopening, reconnect and server command denial."
+      ]
+    },
+    {
+      "name": "Players and connections",
+      "paths": [
+        "ScheduleOne-stripped/PlayerScripts/*",
+        "ScheduleOne-stripped/Networking/*"
+      ],
+      "notes": "Player readiness, ghost host loopback detection, permission snapshot identity, join bootstrap and lobby handling.",
+      "checks": [
+        "Confirm join, leave and reconnect still produce correct player lifecycle events, and that the loopback host is still excluded from player lists."
+      ]
+    },
+    {
+      "name": "Save and load",
+      "paths": [
+        "ScheduleOne-stripped/Persistence/*"
+      ],
+      "notes": "Dedicated save orchestration, autosave and load-on-start rely on persistence internals.",
+      "checks": [
+        "Run a save/load cycle on a dedicated server and confirm world, player and property data survive a restart."
+      ]
+    },
+    {
+      "name": "Time and sleep",
+      "paths": [
+        "ScheduleOne-stripped/GameTime/*.cs",
+        "ScheduleOne-stripped/UI/DailySummary.cs",
+        "ScheduleOne-stripped/UI/SleepMenu.cs"
+      ],
+      "notes": "Sleep cycling ignores the ghost host; `DailySummary` hosts the custom messaging RPCs.",
+      "checks": [
+        "Confirm custom messaging still registers on `DailySummary` and that sleep cycling and time progression work with connected players."
+      ]
+    }
+  ]
 }

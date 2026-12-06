@@ -12,14 +12,67 @@ additional secret, or game installation is required.
 
 `.github/archive-watch.json` tracks `alternate` and `alternate-beta` independently.
 The initial baselines are the archive heads inspected when introducing the watcher,
-not claims that those game builds have passed compatibility testing. The watchlist
-starts with console, input, pause-menu and player declarations.
+not claims that those game builds have passed compatibility testing.
 
-Every later archive version commit produces an investigation, even if no watched
-declarations changed. Other commits trigger only when watched paths change. The
-watcher compares each revision to its parent, including deleted and renamed paths,
-and includes links and affected behavior in the issue. It does not execute archive
-code or automatically apply suggestions from upstream content.
+### What a report contains
+
+For every archive revision after the baseline, the watcher:
+
+1. Parses the stripped declarations of every changed game file before and after
+   the revision and diffs them member by member (added, removed, signature changed).
+2. Builds a static index of how the mod (`mod_sources` in the config) uses game
+   types: Harmony patch targets (including class-level `[HarmonyPatch(typeof(T))]`
+   with method-level names), `___field` injections, typed reflection lookups
+   (`AccessTools.*`, `typeof(T).GetMethod(...)`, `SafeReflection.Find*`),
+   `nameof(T.Member)`, qualified member access through `using` aliases, namespace
+   imports, and `Il2CppScheduleOne` names.
+3. Cross-references the two and classifies each changed game type the mod uses:
+
+| Severity | Meaning |
+|---|---|
+| 🔴 Likely needs mod changes | A member the mod patches, reflects on or references directly was removed or changed, or a used type no longer exists. |
+| 🟠 Needs review | A patched type changed elsewhere, or a changed member's name appears as a string or member access in a file using the type (heuristic). |
+| 🟡 Referenced, low risk | A used type changed, but not in members the mod is known to use. |
+
+Each entry links the upstream file diff and the mod files that use the type, lists
+the members the mod patches (marking unchanged ones), and shows the declaration
+changes. The report also lists configured **focus areas** that changed, with their
+extra manual checks, counts of unreferenced changes by game area, and newly added
+game files, which are where new systems the server may need to support appear.
+
+Issues are titled with the branch, game version and impact counts, and labelled
+`game-update` plus `game-update: breaking` when 🔴 items exist (labels are created
+on first use). Bodies are compacted to fit GitHub's size limit; the full report for
+every investigation is uploaded as the `game-update-reports` workflow artifact and
+the step summary.
+
+Every archive version commit produces an investigation, even without mod impact.
+Other commits trigger only when they affect types the mod uses or a focus area.
+The watcher never executes archive code or copies commit text other than the
+version number. It analyses the mod source at the commit the workflow runs on.
+
+### Limits of the analysis
+
+Archive files are stripped Mono declarations: unchanged declarations do not prove
+unchanged method bodies, assets, or IL2CPP behaviour. Usage matching is static and
+heuristic. It cannot resolve types reached only through runtime strings built
+from variables, and a member name shared by unrelated types can produce 🟠 noise.
+Treat the report as a prioritised starting point for review, not a verdict.
+
+### Configuration
+
+| Key | Purpose |
+|---|---|
+| `branches` | Archive branch to last accounted-for revision. |
+| `archive_root`, `game_namespace`, `il2cpp_prefix` | Archive layout and game namespace mapping. |
+| `mod_sources` | Mod source folders to index (`obj`/`bin` are skipped). |
+| `labels`, `breaking_label` | Issue labels. |
+| `focus_areas` | Named subsystems: `paths` (glob patterns, `*` also matches `/`), `notes` and `checks` copied into the report as checklist items. |
+
+Add a focus area when a subsystem needs manual checks beyond a build and the
+regression suite. You do not need to list files the mod uses: the index finds them.
+
+### Deduplication and baselines
 
 An embedded branch/revision marker deduplicates against all open and closed issues.
 Closing an investigation leaves it closed; reruns recover partial publication
@@ -31,6 +84,13 @@ History is replayed from the checked-in baseline, so missed schedules do not los
 updates and no disposable Actions cache is used as authoritative state. Baselines
 may be advanced in a reviewed PR after all intervening revisions are accounted for.
 Do not advance them to suppress an uninvestigated update.
+
+### Previewing and replaying
+
+A manual dispatch accepts `branch` to inspect one archive branch, and, for dry runs
+only, `from_revision` to replay from an older archive revision. Replays also
+re-render revisions that already have issues, which is useful for previewing the
+report for a past update. Results appear in the step summary and artifact.
 
 ## Automated publication gate
 
@@ -58,6 +118,9 @@ python -m unittest discover -s tests/ArchiveWatcherTests -v
 ./scripts/ci/Run-RegressionTests.ps1
 $env:GH_REPO = 'ifBars/S1DedicatedServers'
 $env:WATCH_DRY_RUN = 'true'
+$env:WATCH_REPORT_DIR = 'archive-watch-reports'   # optional: write full reports
+# Optional replay of a past update:
+# $env:WATCH_BRANCH = 'alternate'; $env:WATCH_FROM = '<archive revision>'
 python scripts/ci/archive_watch.py
 ```
 
