@@ -45,9 +45,10 @@ game files, which are where new systems the server may need to support appear.
 
 Issues are titled with the branch, game version and impact counts, and labelled
 `game-update` plus `game-update: breaking` when 🔴 items exist (labels are created
-on first use). Bodies are compacted to fit GitHub's size limit; the full report for
-every investigation is uploaded as the `game-update-reports` workflow artifact and
-the step summary.
+on first use). Bodies are compacted to fit GitHub's size limit. The complete,
+uncompacted report for every investigation is uploaded as the `game-update-reports`
+workflow artifact; the step summary repeats the size-limited issue bodies and may
+omit later reports when it reaches its own limit.
 
 Every archive version commit produces an investigation, even without mod impact.
 Other commits trigger only when they affect types the mod uses or a focus area.

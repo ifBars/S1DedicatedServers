@@ -281,6 +281,12 @@ namespace DedicatedServerMod.Shared.Patches
     }
 }
 '''
+        source = source.replace('''    [HarmonyPatch("Unresolved")]''', '''    internal static class PlainHelper
+    {
+        private static void Use(object ___plain) { }
+    }
+
+    [HarmonyPatch("Unresolved")]''')
         mod_file = watch.ModIndex({'Shared/Patches/WheelPatches.cs': source}).files[0]
         uses = mod_file.uses(type_change('ScheduleOne.Vehicles.Wheel', 'ScheduleOne.Vehicles'))
         self.assertEqual({('harmony', 'Awake'), ('harmony', 'OnWeatherChange'),
@@ -456,6 +462,10 @@ class InvestigationTests(unittest.TestCase):
         self.assertIn('more line(s)', capped)
         self.assertNotIn('more line(s)', full)
         self.assertIn('public void Extra249()', full)
+        long = 'public void Long(' + ', '.join(f'int a{i}' for i in range(60)) + ')'
+        analysis.reports[0].change.members[0].after.append(long)
+        self.assertIn(long, watch.render_body(self.config, context(), '1', analysis, level=None))
+        self.assertNotIn(long, watch.render_body(self.config, context(), '1', analysis))
 
     def test_branches_have_independent_markers(self):
         self.assertNotEqual(watch.marker('r', 'alternate', 'a'), watch.marker('r', 'alternate-beta', 'a'))

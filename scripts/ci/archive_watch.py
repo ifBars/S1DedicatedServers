@@ -442,13 +442,17 @@ class _ModFile:
                 self.typed.add((target, name, 'harmony'))
             elif not arguments.strip():
                 target = None  # Bare [HarmonyPatch]: targets come from TargetMethods().
-            scopes.append((match.start(), target))
-        # An injection belongs to the patch whose attribute most recently precedes it.
-        starts = [position for position, _ in scopes]
+            scopes.append((match.start(), target, owner))
+        # An injection belongs to the patch whose attribute most recently precedes it, and
+        # only when both sit in the same class: Harmony injects ___fields into patch methods.
+        starts = [position for position, _, _ in scopes]
         for match in _INJECTED_FIELD.finditer(self.text):
             position = bisect.bisect_right(starts, match.start()) - 1
-            token = scopes[position][1] if position >= 0 else None
-            if token:
+            if position < 0:
+                continue
+            _, token, patch_class = scopes[position]
+            enclosing = bisect.bisect_right(class_starts, match.start()) - 1
+            if token and enclosing >= 0 and class_starts[enclosing] == patch_class:
                 self.typed.add((token, match.group(1), 'field-injection'))
         for pattern in (_TYPED_LOOKUP, _REFLECTED_ON_TYPEOF):
             for token, literal, named in pattern.findall(self.text):
@@ -678,7 +682,7 @@ def _code(value):
 
 def _clip(value, limit=MAX_SIGNATURE):
     value = str(value).replace('`', "'")
-    return value if len(value) <= limit else value[:limit - 1] + '…'
+    return value if limit is None or len(value) <= limit else value[:limit - 1] + '…'
 
 
 def _file_link(context, path):
@@ -704,16 +708,18 @@ def _usage_text(finding):
 
 
 def _diff_block(report, max_lines):
+    """Render declaration changes; ``max_lines=None`` (full report) also keeps whole signatures."""
     change = report.change
+    limit = None if max_lines is None else MAX_SIGNATURE
     lines = []
     if change.header_before != change.header_after:
         if change.header_before:
-            lines.append(f'- {_clip(change.header_before)}')
+            lines.append(f'- {_clip(change.header_before, limit)}')
         if change.header_after:
-            lines.append(f'+ {_clip(change.header_after)}')
+            lines.append(f'+ {_clip(change.header_after, limit)}')
     for member in change.members:
-        lines += [f'- {_clip(sig)}' for sig in member.before]
-        lines += [f'+ {_clip(sig)}' for sig in member.after]
+        lines += [f'- {_clip(sig, limit)}' for sig in member.before]
+        lines += [f'+ {_clip(sig, limit)}' for sig in member.after]
     if not lines:
         return []
     hidden = len(lines) - max_lines if max_lines is not None and len(lines) > max_lines else 0
