@@ -14,7 +14,7 @@ on:
         type: string
         default: ''
       from_revision:
-        description: 'Dry runs only: replay from this archive revision instead of the baseline (requires branch)'
+        description: 'Dry runs only: replay starting at this archive revision, inclusive, instead of the baseline (requires branch)'
         type: string
         default: ''
 

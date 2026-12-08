@@ -19,7 +19,10 @@ not claims that those game builds have passed compatibility testing.
 For every archive revision after the baseline, the watcher:
 
 1. Parses the stripped declarations of every changed game file before and after
-   the revision and diffs them member by member (added, removed, signature changed).
+   the revision and diffs them member by member (added, removed, signature changed,
+   overload added). Types are matched by full name and generic arity across all
+   changed files, so a declaration that moved to another file is not reported as
+   removed.
 2. Builds a static index of how the mod (`mod_sources` in the config) uses game
    types: Harmony patch targets (including class-level `[HarmonyPatch(typeof(T))]`
    with method-level names), `___field` injections, typed reflection lookups
@@ -30,7 +33,7 @@ For every archive revision after the baseline, the watcher:
 
 | Severity | Meaning |
 |---|---|
-| 🔴 Likely needs mod changes | A member the mod patches, reflects on or references directly was removed or changed, or a used type no longer exists. |
+| 🔴 Likely needs mod changes | A member the mod patches, reflects on or references directly was removed or changed, a new overload makes a name-only Harmony target or reflection lookup ambiguous, or a used type no longer exists. |
 | 🟠 Needs review | A patched type changed elsewhere, or a changed member's name appears as a string or member access in a file using the type (heuristic). |
 | 🟡 Referenced, low risk | A used type changed, but not in members the mod is known to use. |
 
@@ -88,9 +91,11 @@ Do not advance them to suppress an uninvestigated update.
 ### Previewing and replaying
 
 A manual dispatch accepts `branch` to inspect one archive branch, and, for dry runs
-only, `from_revision` to replay from an older archive revision. Replays also
-re-render revisions that already have issues, which is useful for previewing the
-report for a past update. Results appear in the step summary and artifact.
+only, `from_revision` to replay starting at an older archive revision; that revision
+itself is included in the replay. Replays also re-render revisions that already have
+issues, which is useful for previewing the report for a past update. Results appear
+in the step summary and artifact. The artifact report is written before its issue is
+created and is never compacted.
 
 ## Automated publication gate
 

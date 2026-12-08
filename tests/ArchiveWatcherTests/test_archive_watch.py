@@ -2,6 +2,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -135,7 +136,7 @@ class DeclarationParsingTests(unittest.TestCase):
             self.assertEqual(expected, watch.member_name(signature), signature)
 
     def test_member_level_diff(self):
-        changes = watch.diff_declarations(CONSOLE_PATH, self.types, watch.parse_declarations(CONSOLE_AFTER))
+        changes = watch.diff_declarations(self.types, watch.parse_declarations(CONSOLE_AFTER))
         by_type = {change.name: change for change in changes}
         console = {member.name: member for member in by_type['ScheduleOne.UI.ConsoleUI'].members}
         self.assertEqual('changed', console['SetIsOpen'].change)
@@ -147,8 +148,38 @@ class DeclarationParsingTests(unittest.TestCase):
         self.assertEqual('added', {m.name: m for m in by_type['ScheduleOne.UI.ConsoleUI.EMode'].members}['Locked'].change)
 
     def test_deleted_file_removes_types(self):
-        changes = watch.diff_declarations(CONSOLE_PATH, self.types, {})
+        changes = watch.diff_declarations(self.types, {})
         self.assertEqual({'removed'}, {change.status for change in changes})
+
+    def test_generic_arity_keeps_types_separate(self):
+        source = ('namespace A;\npublic class Box\n{\n    public void Open();\n}\n'
+                  'public class Box<T> : Base<T> where T : class\n{\n    public T Value;\n}\n'
+                  'public class Map<TKey, TValue>\n{\n    public class Entry\n    {\n    }\n}\n')
+        types = watch.parse_declarations(source)
+        self.assertEqual({'A.Box', 'A.Box<>', 'A.Map<,>', 'A.Map<,>.Entry'}, set(types))
+        changes = watch.diff_declarations(types, watch.parse_declarations(
+            source.replace('    public void Open();\n', '')))
+        self.assertEqual(['A.Box'], [change.name for change in changes])
+        generic = watch.TypeChange('A.Map<,>.Entry', 'A', CONSOLE_PATH, 'modified')
+        self.assertEqual('A.Map.Entry', generic.source_name)
+        self.assertEqual('Map.Entry', generic.local_name)
+
+    def test_pure_overload_addition_is_classified_separately(self):
+        after = CONSOLE_BEFORE.replace('    public void SetIsOpen(bool open);\n',
+                                       '    public void SetIsOpen(bool open);\n'
+                                       '    public void SetIsOpen(bool open, int delay);\n')
+        changes = watch.diff_declarations(self.types, watch.parse_declarations(after))
+        member = changes[0].members[0]
+        self.assertEqual(('SetIsOpen', 'overload added'), (member.name, member.change))
+        self.assertEqual([], member.before)
+
+    def test_moved_declaration_is_compared_across_files(self):
+        moved = 'ScheduleOne-stripped/UI/Console/ConsoleUI.cs'
+        before = watch.parse_declarations(CONSOLE_BEFORE, CONSOLE_PATH)
+        self.assertEqual([], watch.diff_declarations(before, watch.parse_declarations(CONSOLE_BEFORE, moved)))
+        changes = watch.diff_declarations(before, watch.parse_declarations(CONSOLE_AFTER, moved))
+        console = {change.name: change for change in changes}['ScheduleOne.UI.ConsoleUI']
+        self.assertEqual(('modified', moved, CONSOLE_PATH), (console.status, console.path, console.previous_path))
 
 
 class ModIndexTests(unittest.TestCase):
@@ -181,6 +212,60 @@ class ModIndexTests(unittest.TestCase):
         player = type_change('ScheduleOne.PlayerScripts.Player', 'ScheduleOne.PlayerScripts')
         self.assertIn(watch.ModUse('reflection', 'Ping', 'Client/Managers/ConsoleManager.cs'),
                       self.manager.uses(player))
+
+    def test_field_injection_belongs_to_its_own_patch_target(self):
+        source = '''using WheelType = ScheduleOne.Vehicles.Wheel;
+using ManagerType = ScheduleOne.Weather.EnvironmentManager;
+using HelperType = ScheduleOne.Weather.Helper;
+using HarmonyLib;
+
+namespace DedicatedServerMod.Shared.Patches
+{
+    [HarmonyPatch(typeof(WheelType), "Awake")]
+    internal static class WheelAwakePatches
+    {
+        private static void Postfix(object ____settings) { }
+    }
+
+    [HarmonyPatch(typeof(ManagerType), "BlendWeatherProfiles")]
+    internal static class BlendPatches
+    {
+        private static void Prefix(object ____activeWeatherVolumes) { }
+    }
+
+    [HarmonyPatch]
+    internal static class DynamicPatches
+    {
+        private static System.Reflection.MethodBase TargetMethod() => null;
+        private static void Prefix(object ___unresolved) { }
+    }
+}
+'''
+        mod_file = watch.ModIndex({'Shared/Patches/WeatherPatches.cs': source}).files[0]
+
+        def injected(name, namespace):
+            return {use.member for use in mod_file.uses(type_change(name, namespace))
+                    if use.kind == 'field-injection'}
+        self.assertEqual({'_settings'}, injected('ScheduleOne.Vehicles.Wheel', 'ScheduleOne.Vehicles'))
+        self.assertEqual({'_activeWeatherVolumes'},
+                         injected('ScheduleOne.Weather.EnvironmentManager', 'ScheduleOne.Weather'))
+        self.assertFalse(any(use.member == 'unresolved' for use in mod_file.uses(
+            type_change('ScheduleOne.Weather.Helper', 'ScheduleOne.Weather'))))
+
+    def test_fully_qualified_member_access_is_direct(self):
+        source = '''namespace DedicatedServerMod.Client
+{
+    internal static class Saver
+    {
+        internal static void Save() => ScheduleOne.PlayerScripts.Player.Local.RequestSavePlayer();
+        internal static void Load() => Il2CppScheduleOne.PlayerScripts.Player.Load();
+    }
+}
+'''
+        mod_file = watch.ModIndex({'Client/Saver.cs': source}).files[0]
+        player = type_change('ScheduleOne.PlayerScripts.Player', 'ScheduleOne.PlayerScripts')
+        self.assertTrue(mod_file.references(player))
+        self.assertEqual({'Local', 'Load'}, {use.member for use in mod_file.uses(player) if use.kind == 'direct'})
 
     def test_heuristic_mentions_ignore_comments(self):
         self.assertTrue(self.manager.mentions('IsConsoleEnabled'))
@@ -227,6 +312,27 @@ class AssessmentTests(unittest.TestCase):
         report = watch.assess(change, index)
         self.assertEqual('review', report.severity)
         self.assertEqual(['Client/Managers/ConsoleManager.cs'], report.findings[0].heuristic)
+
+    def test_overload_addition_breaks_only_name_only_lookups(self):
+        overload = watch.MemberChange('SetIsOpen', 'overload added', [], ['public void SetIsOpen(bool open, int delay)'])
+        patched = watch.assess(type_change(members=[overload]), self.index)
+        self.assertEqual('breaking', patched.severity)
+        caller = ('using ScheduleOne.UI;\nnamespace M { class C { '
+                  'string Name => nameof(ConsoleUI.SetIsOpen); } }')
+        called = watch.assess(type_change(members=[overload]), watch.ModIndex({'Client/C.cs': caller}))
+        self.assertEqual(['direct'], [use.kind for use in called.findings[0].uses])
+        self.assertEqual('review', called.severity)
+
+    def test_moved_file_is_not_a_removed_type(self):
+        moved = 'ScheduleOne-stripped/UI/Console/ConsoleUI.cs'
+        analysis = self.analysis(changes=[('D', CONSOLE_PATH), ('A', moved)], after=CONSOLE_BEFORE)
+        self.assertEqual([], analysis.reports)
+        analysis = self.analysis(changes=[('D', CONSOLE_PATH), ('A', moved)])
+        console = {report.change.name: report for report in analysis.reports}['ScheduleOne.UI.ConsoleUI']
+        self.assertEqual(('modified', moved), (console.change.status, console.change.path))
+        self.assertEqual({'modified'}, {report.change.status for report in analysis.reports})
+        self.assertEqual(0, sum(analysis.other.values()))
+        self.assertEqual([], analysis.added)
 
     def test_referenced_type_with_only_additions_is_info(self):
         index = watch.ModIndex({'Client/Managers/ConsoleManager.cs': MANAGER})
@@ -307,6 +413,15 @@ class InvestigationTests(unittest.TestCase):
         self.assertLessEqual(len(tiny['body']), 500)
         self.assertTrue(tiny['body'].startswith('<!-- s1ds-archive-watch:'))
 
+    def test_full_report_is_not_capped(self):
+        analysis = self.analysis()
+        analysis.reports[0].change.members[0].after.extend(f'public void Extra{i}()' for i in range(250))
+        capped = watch.render_body(self.config, context(), '1', analysis)
+        full = watch.render_body(self.config, context(), '1', analysis, level=None)
+        self.assertIn('more line(s)', capped)
+        self.assertNotIn('more line(s)', full)
+        self.assertIn('public void Extra249()', full)
+
     def test_branches_have_independent_markers(self):
         self.assertNotEqual(watch.marker('r', 'alternate', 'a'), watch.marker('r', 'alternate-beta', 'a'))
 
@@ -380,7 +495,8 @@ class PublicationTests(unittest.TestCase):
                 return VERSION
             if 'diff' in args:
                 self.assertIn('--no-renames', args)
-                return f'D\t{CONSOLE_PATH}'
+                self.assertIn('-z', args)
+                return f'D\0{CONSOLE_PATH}\0'
             return ''
         blobs = {f'parent:{CONSOLE_PATH}': CONSOLE_BEFORE}
         index = watch.ModIndex({'Client/Patches/ConsolePatches.cs': PATCHES})
@@ -392,6 +508,62 @@ class PublicationTests(unittest.TestCase):
         self.assertIn(':first -->', items[0][0])
         self.assertIn(':second -->', items[1][0])
         self.assertIn('type removed', items[0][1]['body'])
+
+    def test_replay_includes_the_named_revision(self):
+        calls = []
+
+        def git(*args, **kwargs):
+            calls.append(args)
+            return ''
+        with patch.object(watch, 'run', side_effect=git):
+            list(watch.inspect_branch(self.config, 'alternate', 'abc1234', 'unused', watch.ModIndex({}),
+                                      lambda *a: context()))
+            list(watch.inspect_branch(self.config, 'alternate', 'abc1234', 'unused', watch.ModIndex({}),
+                                      lambda *a: context(), inclusive=True))
+        ranges = [args[-1] for args in calls if 'rev-list' in args]
+        self.assertEqual(['abc1234', 'abc1234^@'], ranges)
+
+    def test_literal_non_ascii_paths_are_analysed(self):
+        path = 'ScheduleOne-stripped/UI/Café.cs'
+
+        def git(*args, **kwargs):
+            if 'rev-list' in args:
+                return 'rev'
+            if 'rev-parse' in args:
+                return 'parent'
+            if 'show' in args:
+                return VERSION
+            if 'diff' in args:
+                return f'M\0{path}\0'
+            return ''
+        blobs = {f'parent:{path}': CONSOLE_BEFORE, f'rev:{path}': CONSOLE_AFTER}
+        index = watch.ModIndex({'Client/Patches/ConsolePatches.cs': PATCHES})
+        with patch.object(watch, 'run', side_effect=git), \
+                patch.object(watch, 'read_blobs', return_value=blobs) as read:
+            items = list(watch.inspect_branch(self.config, 'alternate', 'baseline', 'unused', index,
+                                              lambda branch, revision, parent: context(revision)))
+        self.assertIn(f'parent:{path}', read.call_args.args[1])
+        self.assertIn('1 likely breaking', items[0][1]['title'])
+
+    def test_report_is_staged_before_the_issue_is_published(self):
+        analysis = watch.Analysis([], [], [], watch.Counter())
+        item = {'title': 'Game update alternate / 1: no direct mod impact detected', 'body': 'b'}
+
+        def inspect(config, branch, *args, **kwargs):
+            yield 'key', item, ('1', analysis, context())
+
+        def publish(*args, **kwargs):
+            raise RuntimeError('issue POST failed')
+        with tempfile.TemporaryDirectory() as reports, \
+                patch.dict(os.environ, {'GH_REPO': 'owner/mod', 'WATCH_DRY_RUN': 'false',
+                                        'WATCH_BRANCH': 'alternate', 'WATCH_FROM': '',
+                                        'WATCH_REPORT_DIR': reports, 'GITHUB_SHA': 'c' * 40}), \
+                patch.object(watch, 'run', return_value='[]'), \
+                patch.object(watch, 'inspect_branch', side_effect=inspect), \
+                patch.object(watch, 'publish', side_effect=publish):
+            with self.assertRaises(RuntimeError):
+                watch.main()
+            self.assertEqual([f'alternate-{"a" * 12}.md'], os.listdir(reports))
 
     def test_baseline_overrides_are_validated(self):
         with patch.dict(os.environ, {'WATCH_BRANCH': 'alternate', 'WATCH_FROM': 'abc1234'}):

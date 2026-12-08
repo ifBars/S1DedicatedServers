@@ -12,6 +12,7 @@ never claims compatibility: stripped Mono declarations say nothing about method
 bodies, assets or IL2CPP behaviour, and the usage index is heuristic.
 """
 
+import bisect
 from collections import Counter
 from dataclasses import dataclass, field
 import fnmatch
@@ -45,7 +46,8 @@ SEVERITY_TITLE = {
 }
 SEVERITY_HELP = {
     'breaking': 'A member the mod patches, reflects on or references directly was removed or '
-                'changed, or a type the mod uses no longer exists.',
+                'changed, an overload added to it makes a name-only Harmony target or reflection '
+                'lookup ambiguous, or a type the mod uses no longer exists.',
     'review': 'A type the mod patches changed elsewhere, or a changed member shares its name '
               'with a string or member access in a file that uses the type.',
     'info': 'A type the mod references changed, but none of the changes touch members the '
@@ -60,6 +62,8 @@ KIND_TEXT = {
     'direct': 'direct reference',
 }
 STRONG_KINDS = tuple(KIND_TEXT)
+# Usage kinds that resolve a member by name alone, so a new overload makes them ambiguous.
+NAME_LOOKUP_KINDS = ('harmony', 'reflection')
 
 
 def run(*args, cwd=None, data=None):
@@ -81,6 +85,7 @@ _DIRECTIVE = re.compile(r'(?m)^\s*#.*$')
 _ATTRIBUTE = re.compile(r'(^|[{;}])(\s*)\[(?:[^\[\]"]|"[^"]*"|\[[^\[\]]*\])*\]', re.M)
 _TYPE_DECL = re.compile(r'\b(class|struct|interface|enum|record)\s+(\w+)')
 _GENERIC_ARGS = re.compile(r'<[^<>]*>')
+_ARITY = re.compile(r'<,*>')
 
 
 def _strip_noise(source):
@@ -134,6 +139,24 @@ def _matching_brace(text, start):
     return index
 
 
+def _arity_suffix(head, start):
+    """Return ``<>``/``<,>``... for the type parameter list starting at ``head[start:]``."""
+    rest = head[start:].lstrip()
+    if not rest.startswith('<'):
+        return ''
+    depth, count = 0, 1
+    for char in rest:
+        if char == '<':
+            depth += 1
+        elif char == '>':
+            depth -= 1
+            if depth == 0:
+                break
+        elif char == ',' and depth == 1:
+            count += 1
+    return '<' + ',' * (count - 1) + '>'
+
+
 def member_name(signature):
     """Return the identifier a normalized member declaration declares."""
     cut = len(signature)
@@ -156,13 +179,14 @@ def member_name(signature):
     return match.group(1) if match else None
 
 
-def parse_declarations(source):
+def parse_declarations(source, path=''):
     """Parse a stripped declaration file.
 
-    Returns ``{full_type_name: {'kind', 'namespace', 'header', 'members'}}`` where
-    ``members`` maps member names to the set of their normalized signatures
-    (overloads share a name). Nested types are both their own entry and a member
-    of their declaring type.
+    Returns ``{full_type_name: {'kind', 'namespace', 'header', 'members', 'path'}}``
+    where ``members`` maps member names to the set of their normalized signatures
+    (overloads share a name). Generic types carry their arity (``Box<>``, ``Map<,>``)
+    so ``Box`` and ``Box<T>`` stay distinct. Nested types are both their own entry
+    and a member of their declaring type.
     """
     text = _strip_noise(source)
     types = {}
@@ -210,14 +234,14 @@ def parse_declarations(source):
                   and '=' not in head[:declaration.start()]
                   and not (scopes and scopes[-1].get('enum'))):
                 parent = innermost_type()
-                simple = declaration.group(2)
+                simple = declaration.group(2) + _arity_suffix(head, declaration.end())
                 if parent:
                     full = f'{parent}.{simple}'
                     types[parent]['members'].setdefault(simple, set()).add(head)
                 else:
                     full = f'{namespace}.{simple}' if namespace else simple
                 types[full] = {'kind': declaration.group(1), 'namespace': namespace,
-                               'header': head, 'members': {}}
+                               'header': head, 'members': {}, 'path': path}
                 scopes.append({'kind': 'type', 'name': full,
                                'enum': declaration.group(1) == 'enum'})
                 buffer = []
@@ -267,37 +291,72 @@ class TypeChange:
     header_before: str = ''
     header_after: str = ''
     members: list = field(default_factory=list)
+    previous_path: str = ''  # set when the declaration moved to another file
+
+    @property
+    def source_name(self):
+        """The name as C# source spells it, without the generic arity suffix."""
+        return _ARITY.sub('', self.name)
 
     @property
     def local_name(self):
-        if self.namespace and self.name.startswith(self.namespace + '.'):
-            return self.name[len(self.namespace) + 1:]
-        return self.name
+        name = self.source_name
+        if self.namespace and name.startswith(self.namespace + '.'):
+            return name[len(self.namespace) + 1:]
+        return name
 
 
-def diff_declarations(path, before, after):
-    """Compare two ``parse_declarations`` results for one archive file."""
+def merge_declarations(target, declarations):
+    """Add one file's ``parse_declarations`` result to a revision-wide mapping."""
+    for name, declaration in declarations.items():
+        existing = target.get(name)
+        if existing is None:
+            target[name] = declaration
+            continue
+        for member, signatures in declaration['members'].items():
+            existing['members'].setdefault(member, set()).update(signatures)
+    return target
+
+
+def _member_change(member, was, now):
+    if not was:
+        kind = 'added'
+    elif not now:
+        kind = 'removed'
+    elif was <= now:
+        # Existing callers still bind, but a name-only lookup now matches several overloads.
+        kind = 'overload added'
+    else:
+        kind = 'changed'
+    return MemberChange(member, kind, sorted(was - now), sorted(now - was))
+
+
+def diff_declarations(before, after):
+    """Compare two declaration mappings keyed by full type name.
+
+    Matching by name rather than by file means a declaration moved to another file
+    is compared with itself instead of being reported as removed and added.
+    """
     changes = []
     for name in sorted(set(before) | set(after)):
         old, new = before.get(name), after.get(name)
         if old is None:
-            changes.append(TypeChange(name, new['namespace'], path, 'added',
+            changes.append(TypeChange(name, new['namespace'], new['path'], 'added',
                                       header_after=new['header']))
             continue
         if new is None:
-            changes.append(TypeChange(name, old['namespace'], path, 'removed',
+            changes.append(TypeChange(name, old['namespace'], old['path'], 'removed',
                                       header_before=old['header']))
             continue
         members = []
         for member in sorted(set(old['members']) | set(new['members'])):
             was, now = old['members'].get(member, set()), new['members'].get(member, set())
-            if was == now:
-                continue
-            kind = 'added' if not was else 'removed' if not now else 'changed'
-            members.append(MemberChange(member, kind, sorted(was - now), sorted(now - was)))
+            if was != now:
+                members.append(_member_change(member, was, now))
         if members or old['header'] != new['header']:
-            changes.append(TypeChange(name, new['namespace'], path, 'modified',
-                                      old['header'], new['header'], members))
+            moved = old['path'] if old['path'] != new['path'] else ''
+            changes.append(TypeChange(name, new['namespace'], new['path'], 'modified',
+                                      old['header'], new['header'], members, moved))
     return changes
 
 
@@ -307,7 +366,7 @@ def diff_declarations(path, before, after):
 
 _CODE_COMMENT = re.compile(r'//[^\n]*|/\*.*?\*/', re.S)
 _STRING = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
-_HARMONY_ATTRIBUTE = re.compile(r'HarmonyPatch\s*\(((?:[^()]|\([^()]*\))*)\)')
+_HARMONY_ATTRIBUTE = re.compile(r'\bHarmonyPatch\b(?:\s*\(((?:[^()]|\([^()]*\))*)\))?')
 _TYPEOF = re.compile(r'typeof\(\s*([\w.:]+)\s*\)')
 _NAMEOF = re.compile(r'nameof\(\s*([\w.:]+)\.(\w+)\s*\)')
 _MEMBER_ARG = re.compile(r'"(\w+)"|nameof\(\s*[\w.:]+\.(\w+)\s*\)')
@@ -351,8 +410,9 @@ class _ModFile:
 
     def _collect_typed_uses(self):
         target = None
+        scopes = []  # (position, patched type token or None) per Harmony attribute
         for match in _HARMONY_ATTRIBUTE.finditer(self.text):
-            arguments = match.group(1)
+            arguments = match.group(1) or ''
             patched = _TYPEOF.search(arguments)
             member = _MEMBER_ARG.search(arguments[patched.end():] if patched else arguments)
             name = member and (member.group(1) or member.group(2))
@@ -361,10 +421,16 @@ class _ModFile:
                 self.typed.add((target, name, 'harmony') if name else (target, None, 'harmony'))
             elif name and target:
                 self.typed.add((target, name, 'harmony'))
-        patched_types = {token for token, _, kind in self.typed if kind == 'harmony'}
-        for field_name in set(_INJECTED_FIELD.findall(self.text)):
-            for token in patched_types:
-                self.typed.add((token, field_name, 'field-injection'))
+            elif not arguments.strip():
+                target = None  # Bare [HarmonyPatch]: targets come from TargetMethods().
+            scopes.append((match.start(), target))
+        # An injection belongs to the patch whose attribute most recently precedes it.
+        starts = [position for position, _ in scopes]
+        for match in _INJECTED_FIELD.finditer(self.text):
+            position = bisect.bisect_right(starts, match.start()) - 1
+            token = scopes[position][1] if position >= 0 else None
+            if token:
+                self.typed.add((token, match.group(1), 'field-injection'))
         for pattern in (_TYPED_LOOKUP, _REFLECTED_ON_TYPEOF):
             for token, literal, named in pattern.findall(self.text):
                 self.typed.add((token, literal or named, 'reflection'))
@@ -387,7 +453,7 @@ class _ModFile:
         return result
 
     def references(self, change):
-        name = change.name
+        name = change.source_name
         if any(q == name or q.startswith(name + '.') for q in self.qualified):
             return True
         if any(name in targets for targets in self.aliases.values()):
@@ -399,7 +465,7 @@ class _ModFile:
         return change.namespace in self.imports and top in self.words
 
     def uses(self, change):
-        name = change.name
+        name = change.source_name
         found = {ModUse(kind, member, self.path)
                  for token, member, kind in self.typed
                  if member and name in self.candidates(token)}
@@ -407,7 +473,7 @@ class _ModFile:
         return found
 
     def patches(self, change):
-        return any(kind == 'harmony' and change.name in self.candidates(token)
+        return any(kind == 'harmony' and change.source_name in self.candidates(token)
                    for token, _, kind in self.typed)
 
     def mentions(self, member):
@@ -415,20 +481,23 @@ class _ModFile:
         return member in self.strings or re.search(rf'\.\s*{re.escape(member)}\b', self.text)
 
     def _accessed(self, change):
-        if change.name in self._access_cache:
-            return self._access_cache[change.name]
-        tokens = {alias for alias, targets in self.aliases.items() if change.name in targets}
+        name = change.source_name
+        if name in self._access_cache:
+            return self._access_cache[name]
+        tokens = {alias for alias, targets in self.aliases.items() if name in targets}
         if change.namespace in self.imports and '.' not in change.local_name:
             tokens.add(change.local_name)
-        tokens.update(q for q in self.qualified if q == change.name)
-        members = set()
+        tokens.update(q for q in self.qualified if q == name)
+        # A fully qualified chain such as Ns.Type.Member.Call() names Member directly.
+        members = {q[len(name) + 1:].split('.')[0] for q in self.qualified
+                   if q.startswith(name + '.')}
         for token in tokens:
             forms = [re.escape(token)]
             if token.startswith(self._namespace):
                 forms.append(re.escape(self._prefix + token))
             for form in forms:
                 members.update(re.findall(rf'(?<![\w.]){form}\s*\.\s*(\w+)', self.text))
-        self._access_cache[change.name] = members
+        self._access_cache[name] = members
         return members
 
 
@@ -463,6 +532,12 @@ class MemberFinding:
     change: MemberChange
     uses: list
     heuristic: list
+
+    @property
+    def breaking(self):
+        if self.change.change == 'overload added':
+            return any(use.kind in NAME_LOOKUP_KINDS for use in self.uses)
+        return bool(self.uses)
 
 
 @dataclass
@@ -506,7 +581,7 @@ def assess(change, index):
         heuristic = [] if direct else [f.path for f in files if f.mentions(member.name)]
         if direct or heuristic:
             findings.append(MemberFinding(member, direct, heuristic))
-    if change.status == 'removed' or any(finding.uses for finding in findings):
+    if change.status == 'removed' or any(finding.breaking for finding in findings):
         severity = 'breaking'
     elif patched or findings:
         severity = 'review'
@@ -532,18 +607,22 @@ def analyze(config, index, changes, read):
     revision (``'new'``) or ``None`` when it does not exist there.
     """
     root = config['archive_root'].rstrip('/') + '/'
-    reports, other, added = [], Counter(), []
+    before, after = {}, {}
     for status, path in changes:
-        referenced = False
         if path.startswith(root) and path.endswith('.cs'):
-            before = parse_declarations(read('old', path) or '') if status != 'A' else {}
-            after = parse_declarations(read('new', path) or '') if status != 'D' else {}
-            for change in diff_declarations(path, before, after):
-                report = assess(change, index)
-                if report:
-                    reports.append(report)
-                    referenced = True
-        if not referenced:
+            if not status.startswith('A'):
+                merge_declarations(before, parse_declarations(read('old', path) or '', path))
+            if not status.startswith('D'):
+                merge_declarations(after, parse_declarations(read('new', path) or '', path))
+    reports, referenced = [], set()
+    for change in diff_declarations(before, after):
+        report = assess(change, index)
+        if report:
+            reports.append(report)
+            referenced.update(path for path in (change.path, change.previous_path) if path)
+    other, added = Counter(), []
+    for status, path in changes:
+        if path not in referenced:
             other[(_area(config, path), status[:1])] += 1
             if status.startswith('A') and path.startswith(root):
                 added.append(path)
@@ -625,12 +704,14 @@ def _diff_block(report, max_lines):
             '</details>', '']
 
 
-def _render_report(report, context, detail, links=True):
+def _render_report(report, context, style, cap, links=True):
     change = report.change
     status = ' — **type removed**' if change.status == 'removed' else ''
     patched = ' · patched by the mod' if report.patched else ''
     lines = [f'#### {_code(change.name)}{status}{patched}',
              f'[Upstream diff of {_code(change.path)}]({_compare_url(context, change.path)})', '']
+    if change.previous_path:
+        lines[-1:-1] = [f'Moved from {_code(change.previous_path)}.']
     files = report.files
     if links:
         shown = ', '.join(_file_link(context, path) for path in files[:MAX_LINKED_FILES])
@@ -648,8 +729,8 @@ def _render_report(report, context, detail, links=True):
         lines += [f'| {_code(f.change.name)} | {f.change.change} | {_usage_text(f)} |'
                   for f in report.findings]
         lines.append('')
-    if detail is not None:
-        lines += _diff_block(report, detail)
+    if style == 'full':
+        lines += _diff_block(report, cap)
     return lines
 
 
@@ -673,11 +754,18 @@ COMPACTION_LEVELS = (
     ({'breaking': ('table', 0), 'review': ('line', 0), 'info': ('line', 0)}, False),
     ({'breaking': ('line', 0), 'review': ('line', 0), 'info': ('line', 0)}, False),
 )
+# The workflow artifact is not size-limited, so it shows every declaration change.
+FULL_REPORT = ({severity: ('full', None) for severity in SEVERITIES}, True)
 
 
 def render_body(config, context, version, analysis, level=0):
-    """Render the issue body. Higher ``level`` values produce more compact output."""
-    styles, links = COMPACTION_LEVELS[min(level, len(COMPACTION_LEVELS) - 1)]
+    """Render a report body.
+
+    Higher ``level`` values produce more compact issue bodies; ``level=None`` renders
+    the uncapped full report used for the workflow artifact.
+    """
+    full = level is None
+    styles, links = FULL_REPORT if full else COMPACTION_LEVELS[min(level, len(COMPACTION_LEVELS) - 1)]
     statuses = Counter(status[:1] for status, _ in analysis.changes)
     revision_url = f'https://github.com/{context.archive}/commit/{context.revision}'
     heading = f'Game version {_code(version)}' if version else 'Archive declaration update'
@@ -713,7 +801,7 @@ def render_body(config, context, version, analysis, level=0):
         if severity == 'info':
             lines += ['<details><summary>Show changes</summary>', '']
         for report in reports:
-            lines += _render_report(report, context, cap if style == 'full' else None, links)
+            lines += _render_report(report, context, style, cap, links)
         if severity == 'info':
             lines += ['</details>', '']
     if not analysis.reports:
@@ -741,8 +829,8 @@ def render_body(config, context, version, analysis, level=0):
         lines += [f'| {_code(area)} | {analysis.other[(area, "A")]} | {analysis.other[(area, "M")]} '
                   f'| {analysis.other[(area, "D")]} |' for area in areas]
         lines += ['', '</details>', '']
-        if analysis.added and level < 3:
-            shown = analysis.added[:150]
+        if analysis.added and (full or level < 3):
+            shown = analysis.added if full else analysis.added[:150]
             root = config['archive_root'].rstrip('/') + '/'
             lines += [f'<details><summary>New game files ({len(analysis.added)})</summary>', '']
             lines += [f'- {_code(path[len(root):])}' for path in shown]
@@ -835,20 +923,24 @@ def read_blobs(directory, specs):
     return blobs
 
 
-def inspect_branch(config, branch, baseline, directory, index, context_for):
+def inspect_branch(config, branch, baseline, directory, index, context_for, inclusive=False):
+    """Yield investigations for revisions after ``baseline`` (from it, if ``inclusive``)."""
     run('git', 'init', '--bare', directory)
     run('git', 'fetch', '--no-tags', f'https://github.com/{config["repository"]}.git',
         f'refs/heads/{branch}:refs/heads/watched', cwd=directory)
     # A rewritten branch must be investigated instead of silently resetting its baseline.
     run('git', 'merge-base', '--is-ancestor', baseline, 'watched', cwd=directory)
-    revisions = run('git', 'rev-list', '--reverse', '--topo-order',
-                    f'{baseline}..watched', cwd=directory).splitlines()
+    # A replay names the first revision to report, so exclude only its parents.
+    excluded = f'{baseline}^@' if inclusive else baseline
+    revisions = run('git', 'rev-list', '--reverse', '--topo-order', 'watched', '--not',
+                    excluded, cwd=directory).splitlines()
     for revision in revisions:
         parent = run('git', 'rev-parse', f'{revision}^', cwd=directory)
         subject = run('git', 'show', '-s', '--format=%s', revision, cwd=directory)
-        changes = [tuple(line.split('\t', 1)) for line in
-                   run('git', 'diff', '--name-status', '--no-renames', parent, revision,
-                       cwd=directory).splitlines() if '\t' in line]
+        # NUL-delimited output keeps non-ASCII paths literal instead of display-quoted.
+        fields = run('git', 'diff', '--name-status', '-z', '--no-renames', parent, revision,
+                     cwd=directory).split('\0')
+        changes = list(zip(fields[0:-1:2], fields[1::2]))
         sources = [path for _, path in changes if path.endswith('.cs')]
         blobs = read_blobs(directory, [f'{rev}:{path}' for rev in (parent, revision)
                                        for path in sources])
@@ -930,18 +1022,21 @@ def main():
     with tempfile.TemporaryDirectory(prefix='s1ds-archive-') as directory:
         for position, (branch, baseline) in enumerate(branches.items()):
             for key, item, (version, analysis, context) in inspect_branch(
-                    config, branch, baseline, str(Path(directory) / str(position)), index, context_for):
+                    config, branch, baseline, str(Path(directory) / str(position)), index,
+                    context_for, inclusive=replay):
                 if key in seen and not replay:
                     continue
+                # Stage the artifact first: a failed write must leave the revision unpublished
+                # so a rerun retries it instead of skipping it by its issue marker.
+                if report_dir:
+                    Path(report_dir).mkdir(parents=True, exist_ok=True)
+                    full = render_body(config, context, version, analysis, level=None)
+                    (Path(report_dir) / f'{branch}-{context.revision[:12]}.md').write_text(
+                        f'# {item["title"]}\n\n{full}\n', encoding='utf-8')
                 if not dry_run and item.get('labels'):
                     ensure_labels(repository, item['labels'])
                 publish([(key, item)], set() if replay else seen, repository, dry_run)
                 reports.append((item, analysis, context))
-                if report_dir:
-                    Path(report_dir).mkdir(parents=True, exist_ok=True)
-                    full = render_body(config, context, version, analysis)
-                    (Path(report_dir) / f'{branch}-{context.revision[:12]}.md').write_text(
-                        f'# {item["title"]}\n\n{full}\n', encoding='utf-8')
 
     summary = ['## Archive watcher', '',
                f'{len(reports)} new investigation(s); dry run: {dry_run}. '
