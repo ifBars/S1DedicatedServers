@@ -131,7 +131,8 @@ jobs:
         run: dotnet build DedicatedServerMod.csproj --no-restore -c Documentation -v normal
 
       - name: Install DocFX
-        run: dotnet tool install -g docfx
+        # docfx 2.82+ ships only net10/net11 tool targets; this job installs the .NET 8 SDK.
+        run: dotnet tool install -g docfx --version 2.81.0
 
       - name: Build Documentation Site
         shell: bash

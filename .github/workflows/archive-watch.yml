@@ -9,6 +9,14 @@ on:
         description: 'Report investigations without creating issues'
         type: boolean
         default: true
+      branch:
+        description: 'Only inspect this archive branch (blank for all configured branches)'
+        type: string
+        default: ''
+      from_revision:
+        description: 'Dry runs only: replay starting at this archive revision, inclusive, instead of the baseline (requires branch)'
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -30,9 +38,20 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Inspect archive revisions
+      - name: Inspect archive revisions against mod usage
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           WATCH_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
+          WATCH_BRANCH: ${{ inputs.branch }}
+          WATCH_FROM: ${{ inputs.from_revision }}
+          WATCH_REPORT_DIR: ${{ runner.temp }}/archive-watch-reports
         run: python scripts/ci/archive_watch.py
+      - name: Upload full reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: game-update-reports
+          path: ${{ runner.temp }}/archive-watch-reports
+          if-no-files-found: ignore
+          retention-days: 90

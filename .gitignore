@@ -339,3 +339,4 @@ skills-lock.json
 
 # Local real-game harnesses and install-specific repro scripts.
 tests/Run-*RealGameTest.ps1
+archive-watch-reports/
