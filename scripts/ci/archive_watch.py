@@ -378,6 +378,12 @@ _REFLECTED_ON_TYPEOF = re.compile(
     r'(?:"(\w+)"|nameof\(\s*[\w.:]+\.(\w+)\s*\))')
 _TYPE_COLON_MEMBER = re.compile(r'"([\w.]+):(\w+)"')
 _INJECTED_FIELD = re.compile(r'\b___(\w+)')
+_CLASS_KEYWORD = re.compile(r'\b(?:class|struct)\s+\w+')
+# The rest of an attribute list that decorates a class rather than a method.
+_CLASS_ATTRIBUTE_TAIL = re.compile(
+    r'[^\]]*\]\s*(?:\[[^\]]*\]\s*)*'
+    r'(?:(?:public|internal|private|protected|static|sealed|abstract|partial|unsafe)\s+)*'
+    r'(?=(?:class|struct)\b)')
 
 
 @dataclass(frozen=True)
@@ -408,10 +414,23 @@ class _ModFile:
         self._collect_typed_uses()
         self._access_cache = {}
 
+    def _patch_class(self, match, class_starts):
+        """Position of the class a Harmony attribute belongs to (-1 outside any class)."""
+        tail = _CLASS_ATTRIBUTE_TAIL.match(self.text, match.end())
+        if tail:
+            return tail.end()  # Class-level attribute: the class it decorates.
+        position = bisect.bisect_right(class_starts, match.start()) - 1
+        return class_starts[position] if position >= 0 else -1
+
     def _collect_typed_uses(self):
-        target = None
+        class_starts = [match.start() for match in _CLASS_KEYWORD.finditer(self.text)]
+        target, owner = None, None
         scopes = []  # (position, patched type token or None) per Harmony attribute
         for match in _HARMONY_ATTRIBUTE.finditer(self.text):
+            patch_class = self._patch_class(match, class_starts)
+            if patch_class != owner:
+                # Name-only attributes inherit a target only within their own patch class.
+                target, owner = None, patch_class
             arguments = match.group(1) or ''
             patched = _TYPEOF.search(arguments)
             member = _MEMBER_ARG.search(arguments[patched.end():] if patched else arguments)
@@ -820,7 +839,7 @@ def render_body(config, context, version, analysis, level=0):
 
     if analysis.other:
         areas = sorted({area for area, _ in analysis.other},
-                       key=lambda area: -sum(analysis.other[(area, s)] for s in 'AMD'))
+                       key=lambda area: (-sum(analysis.other[(area, s)] for s in 'AMD'), area))
         lines += ['### Other archive changes', '',
                   '_Not referenced by the mod. Scan for new systems the dedicated server may need '
                   'to support, suppress or synchronize._', '',

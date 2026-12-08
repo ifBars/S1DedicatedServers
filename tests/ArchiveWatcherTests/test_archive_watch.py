@@ -252,6 +252,41 @@ namespace DedicatedServerMod.Shared.Patches
         self.assertFalse(any(use.member == 'unresolved' for use in mod_file.uses(
             type_change('ScheduleOne.Weather.Helper', 'ScheduleOne.Weather'))))
 
+    def test_name_only_patch_does_not_inherit_another_class_target(self):
+        source = '''using WheelType = ScheduleOne.Vehicles.Wheel;
+using HarmonyLib;
+
+namespace DedicatedServerMod.Shared.Patches
+{
+    [HarmonyPatch(typeof(WheelType)), HarmonyPriority(Priority.First)]
+    [HarmonyPatch("Awake")]
+    internal static class WheelAwakePatches
+    {
+        private static void Postfix(object ____settings) { }
+
+        [HarmonyPatch("OnWeatherChange")]
+        private static void Prefix() { }
+    }
+
+    [HarmonyPatch("Unresolved")]
+    internal static class UnresolvedPatches
+    {
+        private static void Prefix(object ____other) { }
+    }
+
+    internal static class MethodLevelPatches
+    {
+        [HarmonyPatch("AlsoUnresolved")]
+        private static void Prefix(object ____third) { }
+    }
+}
+'''
+        mod_file = watch.ModIndex({'Shared/Patches/WheelPatches.cs': source}).files[0]
+        uses = mod_file.uses(type_change('ScheduleOne.Vehicles.Wheel', 'ScheduleOne.Vehicles'))
+        self.assertEqual({('harmony', 'Awake'), ('harmony', 'OnWeatherChange'),
+                          ('field-injection', '_settings')},
+                         {(use.kind, use.member) for use in uses})
+
     def test_fully_qualified_member_access_is_direct(self):
         source = '''namespace DedicatedServerMod.Client
 {
