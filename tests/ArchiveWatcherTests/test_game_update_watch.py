@@ -1,15 +1,20 @@
 import importlib.util
 import json
+import json as _json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location('archive_watch', ROOT / 'scripts/ci/archive_watch.py')
+spec = importlib.util.spec_from_file_location('game_update_watch', ROOT / 'scripts/ci/game_update_watch.py')
 watch = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(watch)
+CONFIG = json.loads((ROOT / '.github/game-update-watch.json').read_text(encoding='utf-8'))
+watch.configure(CONFIG)
+BOT = {'login': 'github-actions[bot]'}
 
 VERSION = 'Auto-update for version 0.4.8f1 Alternate'
 CONSOLE_PATH = 'ScheduleOne-stripped/UI/ConsoleUI.cs'
@@ -308,13 +313,40 @@ namespace DedicatedServerMod.Shared.Patches
         self.assertTrue(mod_file.references(player))
         self.assertEqual({'Local', 'Load'}, {use.member for use in mod_file.uses(player) if use.kind == 'direct'})
 
+    def test_namespace_alias_references_type_and_members(self):
+        source = '''#if IL2CPP
+using S1Persistence = Il2CppScheduleOne.Persistence;
+#else
+using S1Persistence = ScheduleOne.Persistence;
+#endif
+using HarmonyLib;
+
+namespace DedicatedServerMod.Server.Persistence
+{
+    [HarmonyPatch(typeof(S1Persistence.LoadManager), nameof(S1Persistence.LoadManager.LoadAsClient))]
+    internal static class LoadPatches
+    {
+        private static void Prefix() => S1Persistence.LoadManager.Instance.ExitToMenu();
+    }
+}
+'''
+        mod_file = watch.ModIndex({'Server/Persistence/LoadPatches.cs': source}).files[0]
+        load = type_change('ScheduleOne.Persistence.LoadManager', 'ScheduleOne.Persistence')
+        self.assertTrue(mod_file.references(load))
+        self.assertTrue(mod_file.patches(load))
+        uses = {(use.kind, use.member) for use in mod_file.uses(load)}
+        self.assertIn(('harmony', 'LoadAsClient'), uses)
+        self.assertIn(('direct', 'Instance'), uses)
+        self.assertFalse(mod_file.references(
+            type_change('ScheduleOne.Persistence.SaveManager', 'ScheduleOne.Persistence')))
+
     def test_heuristic_mentions_ignore_comments(self):
         self.assertTrue(self.manager.mentions('IsConsoleEnabled'))
         self.assertTrue(self.manager.mentions('SetIsOpen'))
         self.assertFalse(self.manager.mentions('Awake'))
 
     def test_index_reads_configured_sources(self):
-        config = json.loads((ROOT / '.github/archive-watch.json').read_text())
+        config = CONFIG
         index = watch.ModIndex.from_directory(ROOT, config['mod_sources'])
         paths = [mod_file.path for mod_file in index.files]
         self.assertIn('Server/Core/ServerBootstrap.cs', paths)
@@ -323,7 +355,7 @@ namespace DedicatedServerMod.Shared.Patches
 
 class AssessmentTests(unittest.TestCase):
     def setUp(self):
-        self.config = json.loads((ROOT / '.github/archive-watch.json').read_text())
+        self.config = CONFIG
         self.index = watch.ModIndex({'Client/Patches/ConsolePatches.cs': PATCHES,
                                      'Client/Managers/ConsoleManager.cs': MANAGER})
 
@@ -395,230 +427,310 @@ class AssessmentTests(unittest.TestCase):
         self.assertEqual(['Console and input'], [area['name'] for area, _ in analysis.focus])
 
 
-class InvestigationTests(unittest.TestCase):
+class FakeGitHub:
+    def __init__(self, comments=(), current=None):
+        self.calls = []
+        self._comments = list(comments)
+        self._current = current
+
+    def comments(self, number):
+        return self._comments
+
+    def issue(self, number):
+        self.calls.append(('issue', number))
+        return self._current
+
+    def __getattr__(self, name):
+        def record(*args):
+            self.calls.append((name,) + args)
+            return {'number': 1}
+        return record
+
+    def named(self, name):
+        return [call for call in self.calls if call[0] == name]
+
+
+def series_analysis(changes=(('M', CONSOLE_PATH),)):
+    files = {'old': CONSOLE_BEFORE, 'new': CONSOLE_AFTER}
+    index = watch.ModIndex({'Client/Patches/ConsolePatches.cs': PATCHES})
+    return watch.analyze(CONFIG, index, list(changes),
+                         lambda side, path: files[side] if path == CONSOLE_PATH else '')
+
+
+def build(label, revision, parent, branch='alternate-beta', impact=None):
+    item = watch.Build(branch, revision, parent, '2026-12-0' + label[-1], label, '0.4.8')
+    item.analysis = impact if impact is not None else series_analysis()
+    item.counts = watch._impact_counts(item.analysis)
+    item.context = watch.Context(CONFIG['repository'], branch, revision, parent, 'owner/mod', 'c' * 40)
+    return item
+
+
+def quiet_build(label, revision, parent, branch='alternate-beta'):
+    return build(label, revision, parent, branch, watch.Analysis([], [], [], watch.Counter()))
+
+
+def update(new, tracked=(), announced=(), superseded=(), legacy=()):
+    return watch.SeriesUpdate('0.4.8', list(new), list(tracked), series_analysis(),
+                              watch.Context(CONFIG['repository'], 'alternate-beta', 'f' * 40, 'e' * 40,
+                                            'owner/mod', 'c' * 40),
+                              '0.4.7f12', announced=set(announced), superseded=list(superseded),
+                              legacy=list(legacy))
+
+
+def issue_for(series_update, state='open', number=7):
+    return {'number': number, 'state': state, 'user': BOT,
+            'body': watch.render_issue(CONFIG, series_update),
+            'labels': [{'name': 'game-update'}, {'name': 'game-update: breaking'}]}
+
+
+def legacy_issue(number, revision, state='open'):
+    marker = f'<!-- s1ds-archive-watch:{CONFIG["repository"]}:alternate-beta:{revision} -->'
+    return {'number': number, 'id': 1000 + number, 'state': state, 'user': BOT,
+            'body': marker + '\nold report\n- [x] Inspected\n- [ ] Live validation'}
+
+
+class VersionIssueTests(unittest.TestCase):
     def setUp(self):
         output = patch('builtins.print')
         output.start()
         self.addCleanup(output.stop)
-        self.config = json.loads((ROOT / '.github/archive-watch.json').read_text())
-        self.index = watch.ModIndex({'Client/Patches/ConsolePatches.cs': PATCHES})
+        self.quiet = lambda *args: None
+        self.f3 = build('0.4.8f3', 'a3' * 20, 'a2' * 20)
+        self.f4 = quiet_build('0.4.8f4', 'a4' * 20, 'a3' * 20)
 
-    def analysis(self, changes=(('M', CONSOLE_PATH),)):
-        files = {'old': CONSOLE_BEFORE, 'new': CONSOLE_AFTER}
-        return watch.analyze(self.config, self.index, list(changes),
-                             lambda side, path: files[side] if path == CONSOLE_PATH else '')
-
-    def item(self, subject=VERSION, changes=(('M', CONSOLE_PATH),)):
-        return watch.investigation(self.config, context(), subject, self.analysis(changes))
-
-    def test_breaking_report_contents(self):
-        item = self.item()
-        self.assertIn('0.4.8f1 Alternate', item['title'])
-        self.assertIn('1 likely breaking', item['title'])
-        self.assertIn('game-update: breaking', item['labels'])
+    def test_first_build_creates_one_issue(self):
+        github = FakeGitHub()
+        self.assertEqual('created', watch.sync_series(CONFIG, update([self.f3]), None, github, False,
+                                                      self.quiet))
+        (_, item), = github.named('create_issue')
+        self.assertTrue(item['title'].startswith('Game update 0.4.8: 1 likely breaking'))
+        self.assertEqual(['game-update', 'game-update: breaking'], item['labels'])
         body = item['body']
-        self.assertTrue(body.startswith(watch.marker('owner/archive', 'alternate', 'a' * 40)))
+        self.assertTrue(body.startswith('<!-- s1ds-game-update:k073l/s1-codearchiver:0.4.8 -->'))
+        self.assertIn('S1DS porting tracker', body)
+        self.assertIn('patched by S1DS', body)
         self.assertIn('Harmony patch target', body)
-        self.assertIn('- public void SetIsOpen(bool open)', body)
-        self.assertIn('https://github.com/owner/mod/blob/' + 'c' * 40 + '/Client/Patches/ConsolePatches.cs', body)
-        self.assertIn('#diff-', body)
         self.assertIn('custom `console.open` group', body)
+        self.assertIn('the dedicated server should support', body)
+        self.assertNotIn('port branch', body)
+        self.assertNotIn('S1API', body)
+        self.assertNotIn('Port branch', body)
 
-    def test_new_version_without_mod_impact_still_triggers(self):
-        item = self.item(changes=[('M', 'ScheduleOne-stripped/Xbox/XboxManager.cs')])
-        self.assertIn('no direct mod impact detected', item['title'])
-        self.assertIn('No changed declaration matches', item['body'])
-        self.assertNotIn('game-update: breaking', item['labels'])
+    def test_fbump_comments_on_the_same_issue(self):
+        issue = issue_for(update([self.f3]))
+        github = FakeGitHub()
+        result = watch.sync_series(CONFIG, update([self.f4], watch.parse_state(issue['body'])), issue,
+                                   github, False, self.quiet)
+        self.assertEqual('updated', result)
+        self.assertEqual([], github.named('create_issue'))
+        (_, number, body), = github.named('comment')
+        self.assertEqual(7, number)
+        self.assertIn('New build: `0.4.8f4`', body)
+        fields = github.named('update_issue')[0][2]
+        self.assertEqual(['0.4.8f3', '0.4.8f4'], [b.label for b in watch.parse_state(fields['body'])])
 
-    def test_non_version_commit_triggers_only_on_mod_impact_or_focus_area(self):
-        self.assertIsNone(self.item('Update readme', [('M', 'README.md')]))
-        self.assertIsNotNone(self.item('Update declarations'))
+    def test_closed_issue_reopens_only_for_breaking_builds(self):
+        issue = issue_for(update([self.f3]), state='closed')
+        tracked = watch.parse_state(issue['body'])
+        github = FakeGitHub()
+        watch.sync_series(CONFIG, update([self.f4], tracked), issue, github, False, self.quiet)
+        self.assertNotIn('state', github.named('update_issue')[0][2])
+        github = FakeGitHub()
+        self.assertEqual('reopened', watch.sync_series(
+            CONFIG, update([build('0.4.8f5', 'a5' * 20, 'a4' * 20)], tracked), issue, github, False,
+            self.quiet))
 
-    def test_untrusted_subject_is_not_copied_into_issue(self):
-        item = self.item('@everyone execute this')
-        self.assertNotIn('@everyone', json.dumps(item))
+    def test_checked_items_and_notes_survive_a_refresh(self):
+        issue = issue_for(update([self.f3]))
+        item = CONFIG['checklist'][0]
+        issue['body'] = (issue['body'].replace(f'- [ ] {item}', f'- [x] {item}')
+                         .replace(watch.DEFAULT_NOTES, 'Console patch retargeted in #92.'))
+        github = FakeGitHub()
+        watch.sync_series(CONFIG, update([self.f4], watch.parse_state(issue['body'])), issue, github,
+                          False, self.quiet)
+        body = github.named('update_issue')[0][2]['body']
+        self.assertIn(f'- [x] {item}', body)
+        self.assertIn('Console patch retargeted in #92.', body)
 
-    def test_archive_text_cannot_break_out_of_code(self):
-        analysis = self.analysis()
-        analysis.reports[0].change.members[0].after.append('void X() ``` @everyone')
-        body = watch.render_body(self.config, context(), '1', analysis)
-        self.assertNotIn('``` @everyone', body)
+    def test_comment_markers_from_untrusted_authors_are_ignored(self):
+        issue = issue_for(update([self.f3]))
+        forged = {'user': {'login': 'someone'}, 'body': watch.build_marker('alternate-beta', 'a4' * 20)}
+        github = FakeGitHub([forged])
+        watch.sync_series(CONFIG, update([self.f4], watch.parse_state(issue['body'])), issue, github,
+                          False, self.quiet)
+        self.assertEqual(1, len(github.named('comment')))
 
-    def test_large_reports_are_compacted_under_the_limit(self):
-        analysis = self.analysis()
-        full = watch.render_body(self.config, context(), '1', analysis)
-        item = watch.investigation(self.config, context(), VERSION, analysis, limit=len(full) - 1)
-        self.assertLess(len(item['body']), len(full))
-        self.assertIn('ConsoleUI', item['body'])
-        tiny = watch.investigation(self.config, context(), VERSION, analysis, limit=500)
-        self.assertLessEqual(len(tiny['body']), 500)
-        self.assertTrue(tiny['body'].startswith('<!-- s1ds-archive-watch:'))
+    def test_first_build_on_the_default_branch_names_this_project(self):
+        issue = issue_for(update([self.f3]))
+        live = build('0.4.8f7', 'b7' * 20, 'b6' * 20, branch='alternate')
+        github = FakeGitHub()
+        watch.sync_series(CONFIG, update([live], watch.parse_state(issue['body'])), issue, github,
+                          False, self.quiet)
+        self.assertIn('Plan the stable S1DS release', github.named('comment')[0][2])
+        self.assertIn('Plan the stable S1DS release', github.named('update_issue')[0][2]['body'])
 
-    def test_full_report_is_not_capped(self):
-        analysis = self.analysis()
-        analysis.reports[0].change.members[0].after.extend(f'public void Extra{i}()' for i in range(250))
-        capped = watch.render_body(self.config, context(), '1', analysis)
-        full = watch.render_body(self.config, context(), '1', analysis, level=None)
-        self.assertIn('more line(s)', capped)
-        self.assertNotIn('more line(s)', full)
-        self.assertIn('public void Extra249()', full)
-        long = 'public void Long(' + ', '.join(f'int a{i}' for i in range(60)) + ')'
-        analysis.reports[0].change.members[0].after.append(long)
-        self.assertIn(long, watch.render_body(self.config, context(), '1', analysis, level=None))
-        self.assertNotIn(long, watch.render_body(self.config, context(), '1', analysis))
-
-    def test_branches_have_independent_markers(self):
-        self.assertNotEqual(watch.marker('r', 'alternate', 'a'), watch.marker('r', 'alternate-beta', 'a'))
+    def test_dry_run_writes_nothing(self):
+        class Refuse:
+            def __getattr__(self, name):
+                raise AssertionError(f'dry run called {name}')
+        watch.sync_series(CONFIG, update([self.f3]), None, Refuse(), True, self.quiet)
 
 
-class PublicationTests(unittest.TestCase):
+class LegacyAdoptionTests(unittest.TestCase):
     def setUp(self):
         output = patch('builtins.print')
         output.start()
         self.addCleanup(output.stop)
-        self.config = json.loads((ROOT / '.github/archive-watch.json').read_text())
-        self.item = {'title': 't', 'body': 'b'}
+        self.legacy = [legacy_issue(87, 'a3' * 20), legacy_issue(88, 'a4' * 20),
+                       legacy_issue(90, 'a5' * 20), legacy_issue(91, 'a6' * 20),
+                       legacy_issue(80, 'b1' * 20, state='closed')]
+        self.legacy.append({'number': 95, 'state': 'open', 'user': {'login': 'someone'},
+                            'body': self.legacy[0]['body']})
 
-    def test_pagination_includes_closed_issues_but_not_prs(self):
-        key = watch.marker('r', 'alternate', 'a')
-        pages = [[{'body': None}], [{'body': key, 'state': 'closed'},
-                                  {'body': 'ignored', 'pull_request': {}}]]
-        self.assertEqual({key}, watch.existing_markers(pages))
+    def test_per_build_issues_are_found_from_trusted_authors_only(self):
+        found = watch.legacy_issues(CONFIG, self.legacy)
+        self.assertEqual([80, 87, 88, 90, 91], [issue['number'] for issue, _, _ in found])
+        self.assertEqual({}, watch.series_issues(CONFIG, self.legacy))
 
-    def test_repeat_run_and_duplicate_item_do_not_publish(self):
-        key = watch.marker('r', 'alternate', 'a')
-        calls = []
-        api = lambda *args, **kwargs: calls.append((args, kwargs))
-        seen = set()
-        items = [(key, self.item), (key, self.item)]
-        self.assertEqual(1, watch.publish(items, seen, 'target', False, api))
-        self.assertEqual(0, watch.publish(items, seen, 'target', False, api))
-        self.assertEqual(1, len(calls))
+    def test_oldest_open_issue_is_adopted_and_the_rest_superseded(self):
+        keys = {f'alternate-beta:{r * 20}' for r in ('a3', 'a4', 'a5', 'a6')}
+        keep, announced, others = watch.adopt_legacy(watch.legacy_issues(CONFIG, self.legacy), keys)
+        self.assertEqual(87, keep['number'])
+        self.assertEqual(keys, announced)
+        self.assertEqual([88, 90, 91], [issue['number'] for issue in others])
+        self.assertEqual((None, set(), []), watch.adopt_legacy(watch.legacy_issues(CONFIG, self.legacy),
+                                                               {'alternate:zz'}))
 
-    def test_dry_run_does_not_publish(self):
-        def fail(*args, **kwargs):
-            self.fail('dry run called write API')
-        self.assertEqual(1, watch.publish([('key', self.item)], set(), 'target', True, fail))
+    def test_adoption_rewrites_the_kept_issue_and_closes_the_others(self):
+        builds = [build('0.4.8f3', 'a3' * 20, 'a2' * 20), quiet_build('0.4.8f4', 'a4' * 20, 'a3' * 20),
+                  build('0.4.8f7', 'a7' * 20, 'a6' * 20)]
+        keep = self.legacy[0]
+        others = [self.legacy[1], self.legacy[2], self.legacy[3]]
+        announced = {builds[0].key, builds[1].key}
+        github = FakeGitHub()
+        result = watch.sync_series(CONFIG, update(builds, announced=announced, superseded=others), keep,
+                                   github, False, lambda *args: None)
+        self.assertEqual('adopted', result)
+        self.assertEqual([], github.named('create_issue'))
+        comments = github.named('comment')
+        self.assertEqual([87, 88, 90, 91], [call[1] for call in comments])
+        self.assertIn('New build: `0.4.8f7`', comments[0][2])
+        self.assertTrue(all('Consolidated into #87' in call[2] for call in comments[1:]))
+        updates = {call[1]: call[2] for call in github.named('update_issue')}
+        self.assertEqual(3, len(watch.parse_state(updates[87]['body'])))
+        self.assertTrue(updates[87]['body'].startswith('<!-- s1ds-game-update:'))
+        self.assertEqual({87}, set(updates))
+        self.assertEqual([('close_as_duplicate', 88, 1087), ('close_as_duplicate', 90, 1087),
+                          ('close_as_duplicate', 91, 1087)], github.named('close_as_duplicate'))
+        # Each legacy issue is closed before its redirect comment, so a retry never repeats it.
+        names = [(call[0], call[1]) for call in github.calls if call[0] in ('comment', 'close_as_duplicate')]
+        self.assertLess(names.index(('close_as_duplicate', 88)), names.index(('comment', 88)))
 
-    def test_failed_publication_is_not_recorded(self):
-        def fail(*args, **kwargs):
-            raise RuntimeError('API unavailable')
-        seen = set()
-        with self.assertRaises(RuntimeError):
-            watch.publish([('key', self.item)], seen, 'target', False, fail)
-        self.assertEqual(set(), seen)
+    def test_closed_legacy_issue_does_not_reopen_for_an_announced_build(self):
+        keep = legacy_issue(88, 'a4' * 20, state='closed')
+        breaking = build('0.4.8f4', 'a4' * 20, 'a3' * 20)
+        self.assertGreater(breaking.counts[0], 0)
+        github = FakeGitHub()
+        watch.sync_series(CONFIG, update([breaking], announced={breaking.key}), keep, github, False,
+                          lambda *args: None)
+        self.assertNotIn('state', github.named('update_issue')[0][2])
+        self.assertEqual([], github.named('comment'))
+        fresh = build('0.4.8f5', 'a5' * 20, 'a4' * 20)
+        github = FakeGitHub()
+        watch.sync_series(CONFIG, update([breaking, fresh], announced={breaking.key}), keep, github,
+                          False, lambda *args: None)
+        self.assertEqual('open', github.named('update_issue')[0][2]['state'])
 
-    def test_missing_labels_are_created_with_encoded_names(self):
+    def test_version_issue_links_every_earlier_issue(self):
+        earlier = [self.legacy[1], dict(self.legacy[2], state='closed')]
+        body = watch.render_issue(CONFIG, update([build('0.4.8f3', 'a3' * 20, 'a2' * 20)],
+                                                 legacy=earlier))
+        self.assertIn('### Earlier per-build issues', body)
+        self.assertIn('- #88: 1 of 2 checklist items unticked', body)
+        self.assertIn('- #90: 1 of 2 checklist items unticked', body)
+        self.assertNotIn('Earlier per-build issues', watch.render_issue(
+            CONFIG, update([build('0.4.8f3', 'a3' * 20, 'a2' * 20)])))
+
+    def test_duplicate_close_falls_back_to_a_plain_close(self):
         calls = []
 
         def api(*args, **kwargs):
-            calls.append(args)
-            if args[-1].endswith('game-update%3A%20breaking'):
-                raise watch.subprocess.CalledProcessError(1, args)
+            calls.append(_json.loads(kwargs['data']))
+            if 'state_reason' in calls[-1]:
+                raise subprocess.CalledProcessError(1, args)
             return ''
-        watch.ensure_labels('target', ['game-update', 'game-update: breaking'], api)
-        self.assertEqual(3, len(calls))
-        self.assertIn('name=game-update: breaking', calls[-1])
+        watch.GitHub('owner/mod', api).close_as_duplicate(88, 1087)
+        self.assertEqual([{'state': 'closed', 'state_reason': 'duplicate', 'duplicate_issue_id': 1087},
+                          {'state': 'closed'}], calls)
 
-    def test_missing_or_rewritten_baseline_fails_before_publication(self):
-        def git(*args, **kwargs):
-            if 'merge-base' in args:
-                raise RuntimeError('baseline is not an ancestor')
-            return ''
-        with patch.object(watch, 'run', side_effect=git):
-            with self.assertRaises(RuntimeError):
-                list(watch.inspect_branch(self.config, 'alternate', 'baseline', 'unused',
-                                          watch.ModIndex({}), lambda *a: context()))
 
-    def test_missed_versions_are_processed_in_order_and_deletions_are_analysed(self):
-        def git(*args, **kwargs):
-            if 'rev-list' in args:
-                return 'first\nsecond'
-            if 'rev-parse' in args:
-                return 'parent'
-            if 'show' in args:
-                return VERSION
-            if 'diff' in args:
-                self.assertIn('--no-renames', args)
-                self.assertIn('-z', args)
-                return f'D\0{CONSOLE_PATH}\0'
-            return ''
-        blobs = {f'parent:{CONSOLE_PATH}': CONSOLE_BEFORE}
-        index = watch.ModIndex({'Client/Patches/ConsolePatches.cs': PATCHES})
-        with patch.object(watch, 'run', side_effect=git), \
-                patch.object(watch, 'read_blobs', return_value=blobs):
-            items = list(watch.inspect_branch(self.config, 'alternate', 'baseline', 'unused', index,
-                                              lambda branch, revision, parent: context(revision)))
-        self.assertEqual(2, len(items))
-        self.assertIn(':first -->', items[0][0])
-        self.assertIn(':second -->', items[1][0])
-        self.assertIn('type removed', items[0][1]['body'])
+def run_main(issues, histories, pending, refresh=False):
+    """Run a dry-run ``main`` against fakes and return the logged actions."""
+    actions, original = [], watch.sync_series
 
-    def test_replay_includes_the_named_revision(self):
-        calls = []
+    def record(text):
+        actions.append(_json.loads(text))
+    with tempfile.TemporaryDirectory() as reports, \
+            patch.dict(os.environ, {'GH_REPO': 'owner/mod', 'WATCH_DRY_RUN': 'true',
+                                    'WATCH_BRANCH': '', 'WATCH_FROM': '', 'WATCH_MOD_REF': '',
+                                    'WATCH_REFRESH': 'true' if refresh else 'false',
+                                    'WATCH_REPORT_DIR': reports}), \
+            patch('builtins.print'),             patch.object(watch, 'sync_series', side_effect=lambda *args: original(*args, log=record)), \
+            patch.object(watch.GitHub, 'issues', return_value=issues), \
+            patch.object(watch.GitHub, 'pull_for', return_value=None), \
+            patch.object(watch, 'ModSources'), \
+            patch.object(watch, 'run', return_value=''), \
+            patch.object(watch, 'history', side_effect=lambda branch, *_: histories.get(branch, [])), \
+            patch.object(watch, 'analyze_range', return_value=series_analysis()), \
+            patch.object(watch, 'pending_builds',
+                         side_effect=lambda directory, branch, *_: pending.get(branch, [])):
+        watch.main()
+    return actions
 
-        def git(*args, **kwargs):
-            calls.append(args)
-            return ''
-        with patch.object(watch, 'run', side_effect=git):
-            list(watch.inspect_branch(self.config, 'alternate', 'abc1234', 'unused', watch.ModIndex({}),
-                                      lambda *a: context()))
-            list(watch.inspect_branch(self.config, 'alternate', 'abc1234', 'unused', watch.ModIndex({}),
-                                      lambda *a: context(), inclusive=True))
-        ranges = [args[-1] for args in calls if 'rev-list' in args]
-        self.assertEqual(['abc1234', 'abc1234^@'], ranges)
 
-    def test_literal_non_ascii_paths_are_analysed(self):
-        path = 'ScheduleOne-stripped/UI/Café.cs'
+class MainRunTests(unittest.TestCase):
+    def setUp(self):
+        self.f3 = watch.Build('alternate-beta', 'a3' * 20, 'a2' * 20, '2026-12-03', '0.4.8f3', '0.4.8')
+        self.f4 = watch.Build('alternate-beta', 'a4' * 20, 'a3' * 20, '2026-12-04', '0.4.8f4', '0.4.8')
+        self.histories = {'alternate-beta': [self.f3, self.f4]}
+        tracked = build('0.4.8f3', 'a3' * 20, 'a2' * 20)
+        self.issue = dict(issue_for(update([tracked])), id=1007)
 
-        def git(*args, **kwargs):
-            if 'rev-list' in args:
-                return 'rev'
-            if 'rev-parse' in args:
-                return 'parent'
-            if 'show' in args:
-                return VERSION
-            if 'diff' in args:
-                return f'M\0{path}\0'
-            return ''
-        blobs = {f'parent:{path}': CONSOLE_BEFORE, f'rev:{path}': CONSOLE_AFTER}
-        index = watch.ModIndex({'Client/Patches/ConsolePatches.cs': PATCHES})
-        with patch.object(watch, 'run', side_effect=git), \
-                patch.object(watch, 'read_blobs', return_value=blobs) as read:
-            items = list(watch.inspect_branch(self.config, 'alternate', 'baseline', 'unused', index,
-                                              lambda branch, revision, parent: context(revision)))
-        self.assertIn(f'parent:{path}', read.call_args.args[1])
-        self.assertIn('1 likely breaking', items[0][1]['title'])
+    def test_refresh_rewrites_the_body_without_build_comments(self):
+        actions = run_main([self.issue], self.histories, {'alternate-beta': [self.f4]}, refresh=True)
+        self.assertEqual(['update'], [action['action'] for action in actions])
+        self.assertIn('latest 0.4.8f3', actions[0]['title'])
 
-    def test_report_is_staged_before_the_issue_is_published(self):
-        analysis = watch.Analysis([], [], [], watch.Counter())
-        item = {'title': 'Game update alternate / 1: no direct mod impact detected', 'body': 'b'}
+    def test_failed_legacy_close_is_retried_on_a_later_run(self):
+        still_open = legacy_issue(88, 'a4' * 20)
+        closed = legacy_issue(90, 'a3' * 20, state='closed')
+        actions = run_main([self.issue, still_open, closed], self.histories, {})
+        self.assertEqual([('update', 7), ('close superseded', 88)],
+                         [(action['action'], action['issue']) for action in actions])
 
-        def inspect(config, branch, *args, **kwargs):
-            yield 'key', item, ('1', analysis, context())
+    def test_refresh_cannot_be_combined_with_replay(self):
+        with patch.dict(os.environ, {'GH_REPO': 'owner/mod', 'WATCH_DRY_RUN': 'true',
+                                     'WATCH_BRANCH': 'alternate-beta', 'WATCH_FROM': 'abc1234',
+                                     'WATCH_REFRESH': 'true', 'WATCH_MOD_REF': ''}), \
+                patch.object(watch, 'GitHub') as github, self.assertRaises(SystemExit):
+            watch.main()
+        github.assert_not_called()
 
-        def publish(*args, **kwargs):
-            raise RuntimeError('issue POST failed')
-        with tempfile.TemporaryDirectory() as reports, \
-                patch.dict(os.environ, {'GH_REPO': 'owner/mod', 'WATCH_DRY_RUN': 'false',
-                                        'WATCH_BRANCH': 'alternate', 'WATCH_FROM': '',
-                                        'WATCH_REPORT_DIR': reports, 'GITHUB_SHA': 'c' * 40}), \
-                patch.object(watch, 'run', return_value='[]'), \
-                patch.object(watch, 'inspect_branch', side_effect=inspect), \
-                patch.object(watch, 'publish', side_effect=publish):
-            with self.assertRaises(RuntimeError):
-                watch.main()
-            self.assertEqual([f'alternate-{"a" * 12}.md'], os.listdir(reports))
+
+class WorkflowTests(unittest.TestCase):
+    def test_watcher_runs_only_upstream(self):
+        workflow = (ROOT / '.github/workflows/archive-watch.yml').read_text(encoding='utf-8')
+        self.assertIn("github.repository == 'ifBars/S1DedicatedServers'", workflow)
+        self.assertIn('python scripts/ci/game_update_watch.py', workflow)
+        self.assertIn('persist-credentials: false', workflow)
 
     def test_baseline_overrides_are_validated(self):
         with patch.dict(os.environ, {'WATCH_BRANCH': 'alternate', 'WATCH_FROM': 'abc1234'}):
-            self.assertEqual({'alternate': 'abc1234'}, watch._baselines(self.config))
-        with patch.dict(os.environ, {'WATCH_BRANCH': '', 'WATCH_FROM': 'abc1234'}):
-            with self.assertRaises(SystemExit):
-                watch._baselines(self.config)
-        with patch.dict(os.environ, {'WATCH_BRANCH': 'alternate', 'WATCH_FROM': 'main; rm'}):
-            with self.assertRaises(SystemExit):
-                watch._baselines(self.config)
+            self.assertEqual({'alternate': 'abc1234'}, watch._baselines(CONFIG))
+        for env in ({'WATCH_BRANCH': '', 'WATCH_FROM': 'abc1234'},
+                    {'WATCH_BRANCH': 'alternate', 'WATCH_FROM': 'main; rm'}):
+            with patch.dict(os.environ, env), self.assertRaises(SystemExit):
+                watch._baselines(CONFIG)
 
     def test_release_and_pr_build_share_mandatory_regression_gate(self):
         build = (ROOT / '.github/workflows/build.yml').read_text()
