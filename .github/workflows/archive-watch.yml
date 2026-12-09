@@ -1,12 +1,15 @@
 name: Investigate Game Archive Updates
 
+# One issue per game version (for example 0.4.8). Later builds of that version
+# (0.4.8f4, f5, ...) refresh the issue and add a comment instead of opening new issues.
+
 on:
   schedule:
     - cron: '23 9 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Report investigations without creating issues'
+        description: 'Report without creating, updating or commenting on issues'
         type: boolean
         default: true
       branch:
@@ -17,6 +20,10 @@ on:
         description: 'Dry runs only: replay starting at this archive revision, inclusive, instead of the baseline (requires branch)'
         type: string
         default: ''
+      refresh:
+        description: 'Re-render existing version issues against the current mod source'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -45,8 +52,9 @@ jobs:
           WATCH_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
           WATCH_BRANCH: ${{ inputs.branch }}
           WATCH_FROM: ${{ inputs.from_revision }}
+          WATCH_REFRESH: ${{ inputs.refresh && 'true' || 'false' }}
           WATCH_REPORT_DIR: ${{ runner.temp }}/archive-watch-reports
-        run: python scripts/ci/archive_watch.py
+        run: python scripts/ci/game_update_watch.py
       - name: Upload full reports
         if: always()
         uses: actions/upload-artifact@v4

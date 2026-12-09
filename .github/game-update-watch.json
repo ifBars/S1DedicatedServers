@@ -1,11 +1,21 @@
 {
+  "project": "S1DS",
+  "marker_prefix": "s1ds-game-update",
+  "legacy_marker_prefix": "s1ds-archive-watch",
+  "other_changes_hint": "Scan for new systems the dedicated server may need to support, suppress or synchronize.",
   "repository": "k073l/s1-codearchiver",
   "archive_root": "ScheduleOne-stripped",
   "game_namespace": "ScheduleOne",
   "il2cpp_prefix": "Il2Cpp",
   "branches": {
-    "alternate": "314b7e2f97c134e1abbbfdbc4d8bd2af2e76be6e",
-    "alternate-beta": "9011807297d284945b69c98e188da6982428f42c"
+    "alternate": {
+      "baseline": "314b7e2f97c134e1abbbfdbc4d8bd2af2e76be6e",
+      "channel": "default"
+    },
+    "alternate-beta": {
+      "baseline": "9011807297d284945b69c98e188da6982428f42c",
+      "channel": "beta"
+    }
   },
   "mod_sources": [
     "API",
@@ -14,10 +24,14 @@
     "Shared",
     "Utils"
   ],
+  "trusted_authors": [
+    "github-actions[bot]"
+  ],
   "labels": [
     "game-update"
   ],
   "breaking_label": "game-update: breaking",
+  "reopen_on_breaking": true,
   "focus_areas": [
     {
       "name": "Console and input",
@@ -65,5 +79,15 @@
         "Confirm custom messaging still registers on `DailySummary` and that sleep cycling and time progression work with connected players."
       ]
     }
+  ],
+  "checklist": [
+    "Resolve every 🔴 item: update Harmony targets, reflection names, `___field` injections and direct references in both the `MONO` and `IL2CPP` branches.",
+    "Review 🟠 items; record a change or a no-change rationale for each in the port notes.",
+    "Skim the upstream compare and *Other archive changes* for new systems the dedicated server should support, suppress or synchronize.",
+    "Refresh the private Mono and IL2CPP game assembly branches to the latest {series} build; record the tested game version and assembly revisions.",
+    "Build all four configurations and run the shared regression suite for the proposed mod commit; link the passing run. String-based Harmony and reflection targets fail at runtime, not at build time.",
+    "Record live-game validation as performed or explicitly not performed. CI does not run the game.",
+    "When {series} reaches the default game branch (`alternate`), publish a release built against the refreshed main assemblies.",
+    "Once accounted for, advance the archive baselines in `.github/game-update-watch.json` in a reviewed PR. Do not weaken server authorization to resolve a finding."
   ]
 }
