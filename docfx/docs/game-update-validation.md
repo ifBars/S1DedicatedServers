@@ -25,7 +25,9 @@ archive branch belongs to the single `0.4.8` issue:
    only when the new build has 🔴 items; otherwise it stays closed and still gets
    the comment.
 3. The first build of the version on `alternate` (the default game branch) says
-   in its comment that a release is due.
+   in its comment that a release is due, and the issue body keeps that reminder.
+   An issue created with that build has no comment; the reminder is only in the
+   body.
 
 Ticked checklist items and the text between the `s1ds-game-update-notes` markers
 (*Port notes*) survive the rewrites. Anything else edited in the body is replaced,
@@ -33,8 +35,11 @@ so keep discussion in comments.
 
 Issues from the earlier per-build watcher (marker `s1ds-archive-watch`) are folded
 in on the first run: the oldest open one for the version becomes the version issue,
-and the others are closed with a comment pointing to it. Their builds are not
-announced again.
+and the others are closed as duplicates of it, then get a comment pointing to it.
+Their builds are not announced again, and a closed issue is not reopened for them.
+The version issue lists every earlier issue with its count of unticked checklist
+items under *Earlier per-build issues*. Later runs keep closing any earlier issue
+that is still open, so a failed close is retried without a second comment.
 
 The watcher script is shared with S1API (`.github/scripts/game_update_watch.py`
 there); only the configuration differs. Keep the two copies identical.
@@ -50,7 +55,9 @@ For every archive revision after the baseline, the watcher:
    removed.
 2. Builds a static index of how the mod (`mod_sources` in the config) uses game
    types: Harmony patch targets (including class-level `[HarmonyPatch(typeof(T))]`
-   with method-level names), `___field` injections, typed reflection lookups
+   with method-level names, and separate type, name and parameter-type annotations
+   on one method, merged as Harmony does; a target with parameter types is not
+   made ambiguous by a new overload), `___field` injections, typed reflection lookups
    (`AccessTools.*`, `typeof(T).GetMethod(...)`, `SafeReflection.Find*`),
    `nameof(T.Member)`, qualified member access through `using` aliases of types
    and namespaces (`S1Persistence.LoadManager`), namespace imports, and
@@ -77,8 +84,8 @@ and every per-build report are uploaded as the `game-update-reports` workflow
 artifact.
 
 Every archive version commit is announced, even without mod impact. Other commits
-join the running version and are announced only when they affect types the mod
-uses or a focus area.
+join the running version and are announced only when they change types the mod
+uses (any severity, including 🟡) or a focus area.
 The watcher never executes archive code or copies commit text other than the
 version number. It analyses the mod source at the commit the workflow runs on.
 
@@ -130,7 +137,10 @@ never duplicates a version issue: it is found by its marker.
 A manual dispatch accepts `branch` to inspect one archive branch, and, for dry runs
 only, `from_revision` to replay starting at an older archive revision, inclusive,
 as if no issue existed. `refresh` re-renders existing version issues against the
-current mod source without commenting. Dry runs write nothing; results appear in
+current mod source without commenting; new builds wait for the next normal run,
+and it cannot be combined with `from_revision`. A run limited to one `branch`
+still reads the branches of builds the issue already tracks, so the newest build
+stays the latest. Dry runs write nothing; results appear in
 the step summary and artifact, which is written before any issue is changed.
 
 ## Automated publication gate

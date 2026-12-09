@@ -422,6 +422,9 @@ _CODE_COMMENT = re.compile(r'//[^\n]*|/\*.*?\*/', re.S)
 _STRING = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
 _HARMONY_ATTRIBUTE = re.compile(r'\bHarmonyPatch\b(?:\s*\(((?:[^()]|\([^()]*\))*)\))?')
 _TYPEOF = re.compile(r'typeof\(\s*([\w.:]+)\s*\)')
+_ANY_TYPEOF = re.compile(r'\btypeof\s*\(')  # also generic types such as typeof(List<T>)
+# Text between two attributes that ends one declaration, so they annotate different targets.
+_DECLARATION_BREAK = re.compile(r'[{};]|=>')
 _NAMEOF = re.compile(r'nameof\(\s*([\w.:]+)\.(\w+)\s*\)')
 _MEMBER_ARG = re.compile(r'"(\w+)"|nameof\(\s*[\w.:]+\.(\w+)\s*\)')
 _TYPED_LOOKUP = re.compile(
@@ -486,28 +489,41 @@ class _ModFile:
         class_starts = [match.start() for match in _CLASS_KEYWORD.finditer(self.text)]
         target, owner = None, None
         scopes = []  # (position, patched type token or None) per Harmony attribute
-        for match in _HARMONY_ATTRIBUTE.finditer(self.text):
-            patch_class = self._patch_class(match, class_starts)
+        for group in self._harmony_groups():
+            patch_class = self._patch_class(group[0], class_starts)
             if patch_class != owner:
                 # Name-only attributes inherit a target only within their own patch class.
                 target, owner = None, patch_class
-            arguments = match.group(1) or ''
-            patched = _TYPEOF.search(arguments)
-            scope = arguments[patched.end():] if patched else arguments
-            member = _MEMBER_ARG.search(scope)
-            name = member and (member.group(1) or member.group(2))
-            # Parameter types after the member name select one overload, so a new overload
-            # cannot make the patch ambiguous.
-            rest = scope[member.end():] if member else ''
-            kind = 'harmony-signature' if name and _TYPEOF.search(rest) else 'harmony'
-            if patched:
-                target = patched.group(1)
-                self.typed.add((target, name, kind) if name else (target, None, 'harmony'))
-            elif name and target:
-                self.typed.add((target, name, kind))
-            elif not arguments.strip():
+            declared, name, signature, bare = None, None, False, False
+            # Harmony merges the annotations of one method: [HarmonyPatch(typeof(T))],
+            # [HarmonyPatch("Run")] and [HarmonyPatch(new Type[] { ... })] select Run(...).
+            for match in group:
+                arguments = (match.group(1) or '').strip()
+                if not arguments:
+                    bare = True
+                    continue
+                if arguments.startswith('new'):  # HarmonyPatch(Type[] argumentTypes, ...)
+                    signature = signature or bool(_ANY_TYPEOF.search(arguments))
+                    continue
+                patched = _TYPEOF.match(arguments)  # the declaring type always comes first
+                if patched:
+                    declared = patched.group(1)
+                scope = arguments[patched.end():] if patched else arguments
+                member = _MEMBER_ARG.search(scope)
+                if member:
+                    name = name or member.group(1) or member.group(2)
+                    # Parameter types after the member name select one overload, so a new
+                    # overload cannot make the patch ambiguous.
+                    signature = signature or bool(_ANY_TYPEOF.search(scope[member.end():]))
+            if declared:
+                target = declared
+            elif bare and not name:
                 target = None  # Bare [HarmonyPatch]: targets come from TargetMethods().
-            scopes.append((match.start(), target, owner))
+            if target and name:
+                self.typed.add((target, name, 'harmony-signature' if signature else 'harmony'))
+            elif declared:
+                self.typed.add((declared, None, 'harmony'))
+            scopes.extend((match.start(), target, owner) for match in group)
         # An injection belongs to the patch whose attribute most recently precedes it, and
         # only when both sit in the same class: Harmony injects ___fields into patch methods.
         starts = [position for position, _, _ in scopes]
@@ -526,6 +542,16 @@ class _ModFile:
             self.typed.add((token, name, 'reflection'))
         for token, name in _NAMEOF.findall(self.text):
             self.typed.add((token, name, 'direct'))
+
+    def _harmony_groups(self):
+        """Harmony attributes grouped by the declaration they annotate, in source order."""
+        groups, previous = [], None
+        for match in _HARMONY_ATTRIBUTE.finditer(self.text):
+            if previous is None or _DECLARATION_BREAK.search(self.text, previous, match.start()):
+                groups.append([])
+            groups[-1].append(match)
+            previous = match.end()
+        return groups
 
     def candidates(self, token):
         """Fully qualified game type names a type token in this file may denote."""
@@ -601,9 +627,12 @@ class _ModFile:
         members = {q[len(name) + 1:].split('.')[0] for q in self.qualified
                    if q.startswith(name + '.')}
         for token in tokens:
-            forms = [re.escape(token)]
+            spellings = [token]
             if token.startswith(self._namespace):
-                forms.append(re.escape(self._prefix + token))
+                spellings.append(self._prefix + token)
+            # Same dot rule as type detection: "Alias . Type . Member" names Member.
+            forms = [r'\s*\.\s*'.join(re.escape(part) for part in spelling.split('.'))
+                     for spelling in spellings]
             for form in forms:
                 members.update(re.findall(rf'(?<![\w.]){form}\s*\.\s*(\w+)', self.text))
         self._access_cache[name] = members
@@ -1095,6 +1124,7 @@ class SeriesUpdate:
     newest: object = None  # the newest build across branches; defaults to the last one
     announced: set = field(default_factory=set)  # build keys a legacy issue already reported
     superseded: list = field(default_factory=list)  # open legacy issues to fold into this one
+    legacy: list = field(default_factory=list)  # every earlier per-build issue of this version
 
     @property
     def builds(self):
@@ -1157,6 +1187,22 @@ def _builds_table(update, config):
                         f'revision){port}._', '']
 
 
+def _legacy_lines(update):
+    """Links to the earlier per-build issues this one replaces, with their open items."""
+    if not update.legacy:
+        return []
+    lines = ['### Earlier per-build issues', '',
+             '_These issues were consolidated into this one. Each shows how many of its '
+             'checklist items were left unticked; track the remaining work in the checklist '
+             'below._', '']
+    for issue in sorted(update.legacy, key=lambda item: item['number']):
+        body = issue.get('body') or ''
+        open_items = len(re.findall(r'(?m)^\s*- \[ \] ', body))
+        total = open_items + len(re.findall(r'(?m)^\s*- \[[xX]\] ', body))
+        lines.append(f'- #{issue["number"]}: {open_items} of {total} checklist items unticked')
+    return lines + ['']
+
+
 def _checklist(config, update):
     port = update.port_branch or config.get('port_branch', '').format(series=update.series)
     return [f'- [ ] {item.format(series=update.series, port_branch=port)}'
@@ -1207,7 +1253,7 @@ def render_issue(config, update, previous_body='', level=0):
         lines += ['', '> [!IMPORTANT]', f'> {update.series} reached the default game branch '
                   f'({_code(live[0].branch)}) with {_code(live[0].name)}. Plan the stable {PROJECT} '
                   'release (see the checklist).']
-    lines += ['', '### Builds', '', *_builds_table(update, config),
+    lines += ['', '### Builds', '', *_builds_table(update, config), *_legacy_lines(update),
               '### Port notes', '', NOTES_START, notes_section(previous_body), NOTES_END, '',
               *TRIAGE_NOTE,
               f'_The sections below compare the whole version against {shipped}: they map the '
@@ -1270,7 +1316,7 @@ def issue_labels(config, update):
 
 def comment_worthy(build):
     """Version builds always notify; other archive commits only when they touch the project."""
-    return bool(build.label) or build.counts[0] or build.counts[1] or bool(build.analysis.focus)
+    return bool(build.label) or any(build.counts) or bool(build.analysis.focus)
 
 
 # --------------------------------------------------------------------------------------
@@ -1380,6 +1426,15 @@ class GitHub:
         self.api('gh', 'api', f'repos/{self.repository}/issues/{number}', '--method', 'PATCH',
                  '--input', '-', data=json.dumps(fields))
 
+    def close_as_duplicate(self, number, duplicate_of_id):
+        fields = {'state': 'closed', 'state_reason': 'duplicate'}
+        if duplicate_of_id:
+            fields['duplicate_issue_id'] = duplicate_of_id
+        try:
+            self.update_issue(number, fields)
+        except subprocess.CalledProcessError:
+            self.update_issue(number, {'state': 'closed'})  # API without duplicate support
+
     def comment(self, number, body):
         self.api('gh', 'api', f'repos/{self.repository}/issues/{number}/comments', '--method', 'POST',
                  '--input', '-', data=json.dumps({'body': body}))
@@ -1458,7 +1513,8 @@ def sync_series(config, update, issue, github, dry_run, log=print):
 
     number = issue['number']
     previous = issue.get('body') or ''
-    breaking_new = any(build.counts[0] for build in update.new)
+    # Builds a legacy issue already announced are not news, so they never reopen.
+    breaking_new = any(build.counts[0] for build in update.new if build.key not in update.announced)
     reopen = (issue.get('state') == 'closed' and breaking_new
               and config.get('reopen_on_breaking', True))
     default_branches = _default_branches(config)
@@ -1513,9 +1569,11 @@ def sync_series(config, update, issue, github, dry_run, log=print):
     for old in update.superseded:
         log(json.dumps({'action': 'close superseded', 'issue': old['number'], 'into': number}))
         if not dry_run:
+            # Close first: only open legacy issues are retried, so a failed close is retried
+            # on the next run and a failed comment is never posted twice.
+            github.close_as_duplicate(old['number'], issue.get('id'))
             github.comment(old['number'], f'Consolidated into #{number}, which now tracks every '
-                                          f'{update.series} build in one issue.')
-            github.update_issue(old['number'], {'state': 'closed', 'state_reason': 'not_planned'})
+                                          f'{update.series} build in one issue and links back here.')
     if update.announced:
         return 'adopted'
     return 'reopened' if reopen else 'updated'
@@ -1571,6 +1629,9 @@ def main():
     override = os.environ.get('WATCH_MOD_REF', '').strip()
     if not dry_run and (replay or override):
         raise SystemExit('WATCH_FROM and WATCH_MOD_REF are only allowed for dry runs')
+    if refresh and replay:
+        raise SystemExit('WATCH_REFRESH re-renders tracked builds; it cannot be combined with '
+                         'WATCH_FROM, which replays as if no issue existed')
     branches = _baselines(config)
     report_dir = os.environ.get('WATCH_REPORT_DIR')
     run_url = ''
@@ -1588,25 +1649,44 @@ def main():
         mods = ModSources(config, repository, source)
         run('git', 'init', '--bare', archive)
         histories, pending = {}, {}
+
+        def load(branch):
+            if branch not in histories:
+                run('git', 'fetch', '--no-tags', f'https://github.com/{config["repository"]}.git',
+                    f'+refs/heads/{branch}:refs/watch/{branch}', cwd=archive)
+                histories[branch] = history(branch, archive, f'refs/watch/{branch}')
+            return histories[branch]
+
         for branch, baseline in branches.items():
-            run('git', 'fetch', '--no-tags', f'https://github.com/{config["repository"]}.git',
-                f'+refs/heads/{branch}:refs/watch/{branch}', cwd=archive)
-            histories[branch] = history(branch, archive, f'refs/watch/{branch}')
-            for build in pending_builds(archive, branch, baseline, histories[branch], replay):
+            for build in pending_builds(archive, branch, baseline, load(branch), replay):
                 pending.setdefault(build.series, []).append(build)
         if refresh:
             # Refresh only re-renders existing issues. Pending builds stay unrecorded so
             # the next normal run still comments on them and creates missing issues.
             pending = {series: [] for series in existing
                        if any(series_bounds(builds, series) for builds in histories.values())}
+        if not replay:
+            # An open legacy issue still needs closing even when its version has no new build.
+            revisions = {(build.branch, build.revision): build.series
+                         for builds in histories.values() for build in builds}
+            for old, branch, revision in legacy:
+                series = revisions.get((branch, revision))
+                if old.get('state') == 'open' and series:
+                    pending.setdefault(series, [])
 
         for series in sorted(pending, key=version_key):
             issue = existing.get(series)
-            tracked, announced, superseded = [], set(), []
-            if issue is None and legacy and not replay:
+            tracked, announced, superseded, earlier = [], set(), [], []
+            if legacy and not replay:
                 keys = {build.key for builds in histories.values() for build in builds
                         if build.series == series}
-                issue, announced, superseded = adopt_legacy(legacy, keys)
+                if issue is None:
+                    issue, announced, superseded = adopt_legacy(legacy, keys)
+                if issue is not None:
+                    earlier = [old for old, branch, revision in legacy
+                               if f'{branch}:{revision}' in keys and old['number'] != issue['number']]
+                    # Keep closing open legacy issues on later runs, so a failed close is retried.
+                    superseded = [old for old in earlier if old.get('state') == 'open']
             if issue is not None and not replay and not announced:
                 tracked = parse_state(issue.get('body'))
                 if tracked is None:
@@ -1614,8 +1694,12 @@ def main():
                                      'marker; restore it before rerunning.')
             known = {build.key for build in tracked}
             new = [build for build in pending[series] if build.key not in known]
-            if not new and not (refresh and issue):
+            if not new and not (refresh and issue) and not superseded:
                 continue
+            # A branch-filtered run still needs every tracked build's branch to find the newest.
+            for build in tracked:
+                if build.branch in config['branches']:
+                    load(build.branch)
             port = config.get('port_branch', '').format(series=series)
             port = port if mods.branch_exists(port) else ''
             for build in new:
@@ -1628,16 +1712,18 @@ def main():
             primary = newest_build(tracked + new, histories)
             if primary is None:
                 continue
-            anchor, first, latest = series_bounds(histories[primary.branch], series)
+            # End at the newest recorded or new build, not the branch tip: a refresh must
+            # not report pending builds it has not recorded.
+            anchor, first, _ = series_bounds(histories[primary.branch], series)
             index = mods.index(override or _mod_ref(config, primary.branch))
             anchor_revision = first.parent
-            cumulative = analyze_range(config, archive, index, anchor_revision, latest.revision)
-            context = Context(config['repository'], primary.branch, latest.revision,
+            cumulative = analyze_range(config, archive, index, anchor_revision, primary.revision)
+            context = Context(config['repository'], primary.branch, primary.revision,
                               anchor_revision, repository, index.revision, index.ref, run_url)
             update = SeriesUpdate(series, new, tracked, cumulative, context,
                                   anchor.label if anchor else '', port,
                                   github.pull_for(port) if port else None, primary,
-                                  announced, superseded)
+                                  announced, superseded, earlier)
             # Stage the artifacts first: a failed write leaves the issue untouched for a rerun.
             if report_dir:
                 folder = Path(report_dir)

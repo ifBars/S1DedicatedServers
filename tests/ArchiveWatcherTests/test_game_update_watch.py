@@ -1,7 +1,10 @@
 import importlib.util
 import json
+import json as _json
 import os
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -466,11 +469,12 @@ def quiet_build(label, revision, parent, branch='alternate-beta'):
     return build(label, revision, parent, branch, watch.Analysis([], [], [], watch.Counter()))
 
 
-def update(new, tracked=(), announced=(), superseded=()):
+def update(new, tracked=(), announced=(), superseded=(), legacy=()):
     return watch.SeriesUpdate('0.4.8', list(new), list(tracked), series_analysis(),
                               watch.Context(CONFIG['repository'], 'alternate-beta', 'f' * 40, 'e' * 40,
                                             'owner/mod', 'c' * 40),
-                              '0.4.7f12', announced=set(announced), superseded=list(superseded))
+                              '0.4.7f12', announced=set(announced), superseded=list(superseded),
+                              legacy=list(legacy))
 
 
 def issue_for(series_update, state='open', number=7):
@@ -481,7 +485,8 @@ def issue_for(series_update, state='open', number=7):
 
 def legacy_issue(number, revision, state='open'):
     marker = f'<!-- s1ds-archive-watch:{CONFIG["repository"]}:alternate-beta:{revision} -->'
-    return {'number': number, 'state': state, 'user': BOT, 'body': marker + '\nold report'}
+    return {'number': number, 'id': 1000 + number, 'state': state, 'user': BOT,
+            'body': marker + '\nold report\n- [x] Inspected\n- [ ] Live validation'}
 
 
 class VersionIssueTests(unittest.TestCase):
@@ -614,8 +619,102 @@ class LegacyAdoptionTests(unittest.TestCase):
         updates = {call[1]: call[2] for call in github.named('update_issue')}
         self.assertEqual(3, len(watch.parse_state(updates[87]['body'])))
         self.assertTrue(updates[87]['body'].startswith('<!-- s1ds-game-update:'))
-        self.assertEqual({'state': 'closed', 'state_reason': 'not_planned'}, updates[88])
-        self.assertEqual({88, 90, 91}, set(updates) - {87})
+        self.assertEqual({87}, set(updates))
+        self.assertEqual([('close_as_duplicate', 88, 1087), ('close_as_duplicate', 90, 1087),
+                          ('close_as_duplicate', 91, 1087)], github.named('close_as_duplicate'))
+        # Each legacy issue is closed before its redirect comment, so a retry never repeats it.
+        names = [(call[0], call[1]) for call in github.calls if call[0] in ('comment', 'close_as_duplicate')]
+        self.assertLess(names.index(('close_as_duplicate', 88)), names.index(('comment', 88)))
+
+    def test_closed_legacy_issue_does_not_reopen_for_an_announced_build(self):
+        keep = legacy_issue(88, 'a4' * 20, state='closed')
+        breaking = build('0.4.8f4', 'a4' * 20, 'a3' * 20)
+        self.assertGreater(breaking.counts[0], 0)
+        github = FakeGitHub()
+        watch.sync_series(CONFIG, update([breaking], announced={breaking.key}), keep, github, False,
+                          lambda *args: None)
+        self.assertNotIn('state', github.named('update_issue')[0][2])
+        self.assertEqual([], github.named('comment'))
+        fresh = build('0.4.8f5', 'a5' * 20, 'a4' * 20)
+        github = FakeGitHub()
+        watch.sync_series(CONFIG, update([breaking, fresh], announced={breaking.key}), keep, github,
+                          False, lambda *args: None)
+        self.assertEqual('open', github.named('update_issue')[0][2]['state'])
+
+    def test_version_issue_links_every_earlier_issue(self):
+        earlier = [self.legacy[1], dict(self.legacy[2], state='closed')]
+        body = watch.render_issue(CONFIG, update([build('0.4.8f3', 'a3' * 20, 'a2' * 20)],
+                                                 legacy=earlier))
+        self.assertIn('### Earlier per-build issues', body)
+        self.assertIn('- #88: 1 of 2 checklist items unticked', body)
+        self.assertIn('- #90: 1 of 2 checklist items unticked', body)
+        self.assertNotIn('Earlier per-build issues', watch.render_issue(
+            CONFIG, update([build('0.4.8f3', 'a3' * 20, 'a2' * 20)])))
+
+    def test_duplicate_close_falls_back_to_a_plain_close(self):
+        calls = []
+
+        def api(*args, **kwargs):
+            calls.append(_json.loads(kwargs['data']))
+            if 'state_reason' in calls[-1]:
+                raise subprocess.CalledProcessError(1, args)
+            return ''
+        watch.GitHub('owner/mod', api).close_as_duplicate(88, 1087)
+        self.assertEqual([{'state': 'closed', 'state_reason': 'duplicate', 'duplicate_issue_id': 1087},
+                          {'state': 'closed'}], calls)
+
+
+def run_main(issues, histories, pending, refresh=False):
+    """Run a dry-run ``main`` against fakes and return the logged actions."""
+    actions, original = [], watch.sync_series
+
+    def record(text):
+        actions.append(_json.loads(text))
+    with tempfile.TemporaryDirectory() as reports, \
+            patch.dict(os.environ, {'GH_REPO': 'owner/mod', 'WATCH_DRY_RUN': 'true',
+                                    'WATCH_BRANCH': '', 'WATCH_FROM': '', 'WATCH_MOD_REF': '',
+                                    'WATCH_REFRESH': 'true' if refresh else 'false',
+                                    'WATCH_REPORT_DIR': reports}), \
+            patch('builtins.print'),             patch.object(watch, 'sync_series', side_effect=lambda *args: original(*args, log=record)), \
+            patch.object(watch.GitHub, 'issues', return_value=issues), \
+            patch.object(watch.GitHub, 'pull_for', return_value=None), \
+            patch.object(watch, 'ModSources'), \
+            patch.object(watch, 'run', return_value=''), \
+            patch.object(watch, 'history', side_effect=lambda branch, *_: histories.get(branch, [])), \
+            patch.object(watch, 'analyze_range', return_value=series_analysis()), \
+            patch.object(watch, 'pending_builds',
+                         side_effect=lambda directory, branch, *_: pending.get(branch, [])):
+        watch.main()
+    return actions
+
+
+class MainRunTests(unittest.TestCase):
+    def setUp(self):
+        self.f3 = watch.Build('alternate-beta', 'a3' * 20, 'a2' * 20, '2026-12-03', '0.4.8f3', '0.4.8')
+        self.f4 = watch.Build('alternate-beta', 'a4' * 20, 'a3' * 20, '2026-12-04', '0.4.8f4', '0.4.8')
+        self.histories = {'alternate-beta': [self.f3, self.f4]}
+        tracked = build('0.4.8f3', 'a3' * 20, 'a2' * 20)
+        self.issue = dict(issue_for(update([tracked])), id=1007)
+
+    def test_refresh_rewrites_the_body_without_build_comments(self):
+        actions = run_main([self.issue], self.histories, {'alternate-beta': [self.f4]}, refresh=True)
+        self.assertEqual(['update'], [action['action'] for action in actions])
+        self.assertIn('latest 0.4.8f3', actions[0]['title'])
+
+    def test_failed_legacy_close_is_retried_on_a_later_run(self):
+        still_open = legacy_issue(88, 'a4' * 20)
+        closed = legacy_issue(90, 'a3' * 20, state='closed')
+        actions = run_main([self.issue, still_open, closed], self.histories, {})
+        self.assertEqual([('update', 7), ('close superseded', 88)],
+                         [(action['action'], action['issue']) for action in actions])
+
+    def test_refresh_cannot_be_combined_with_replay(self):
+        with patch.dict(os.environ, {'GH_REPO': 'owner/mod', 'WATCH_DRY_RUN': 'true',
+                                     'WATCH_BRANCH': 'alternate-beta', 'WATCH_FROM': 'abc1234',
+                                     'WATCH_REFRESH': 'true', 'WATCH_MOD_REF': ''}), \
+                patch.object(watch, 'GitHub') as github, self.assertRaises(SystemExit):
+            watch.main()
+        github.assert_not_called()
 
 
 class WorkflowTests(unittest.TestCase):
