@@ -308,6 +308,33 @@ namespace DedicatedServerMod.Shared.Patches
         self.assertTrue(mod_file.references(player))
         self.assertEqual({'Local', 'Load'}, {use.member for use in mod_file.uses(player) if use.kind == 'direct'})
 
+    def test_namespace_alias_references_type_and_members(self):
+        source = '''#if IL2CPP
+using S1Persistence = Il2CppScheduleOne.Persistence;
+#else
+using S1Persistence = ScheduleOne.Persistence;
+#endif
+using HarmonyLib;
+
+namespace DedicatedServerMod.Server.Persistence
+{
+    [HarmonyPatch(typeof(S1Persistence.LoadManager), nameof(S1Persistence.LoadManager.LoadAsClient))]
+    internal static class LoadPatches
+    {
+        private static void Prefix() => S1Persistence.LoadManager.Instance.ExitToMenu();
+    }
+}
+'''
+        mod_file = watch.ModIndex({'Server/Persistence/LoadPatches.cs': source}).files[0]
+        load = type_change('ScheduleOne.Persistence.LoadManager', 'ScheduleOne.Persistence')
+        self.assertTrue(mod_file.references(load))
+        self.assertTrue(mod_file.patches(load))
+        uses = {(use.kind, use.member) for use in mod_file.uses(load)}
+        self.assertIn(('harmony', 'LoadAsClient'), uses)
+        self.assertIn(('direct', 'Instance'), uses)
+        self.assertFalse(mod_file.references(
+            type_change('ScheduleOne.Persistence.SaveManager', 'ScheduleOne.Persistence')))
+
     def test_heuristic_mentions_ignore_comments(self):
         self.assertTrue(self.manager.mentions('IsConsoleEnabled'))
         self.assertTrue(self.manager.mentions('SetIsOpen'))

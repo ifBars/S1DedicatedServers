@@ -475,11 +475,29 @@ class _ModFile:
         result.update(f'{imported}.{token}' for imported in self.imports)
         return result
 
+    def namespace_alias_forms(self, name):
+        """``Alias.Type`` spellings of ``name`` through aliases of an enclosing namespace.
+
+        For example ``using S1Persistence = ScheduleOne.Persistence;`` with
+        ``S1Persistence.LoadManager``.
+        """
+        forms = set()
+        for alias, targets in self.aliases.items():
+            for target in targets:
+                if name.startswith(target + '.'):
+                    form = f'{alias}.{name[len(target) + 1:]}'
+                    pattern = r'\s*\.\s*'.join(re.escape(part) for part in form.split('.'))
+                    if re.search(rf'(?<![\w.]){pattern}\b', self.text):
+                        forms.add(form)
+        return forms
+
     def references(self, change):
         name = change.source_name
         if any(q == name or q.startswith(name + '.') for q in self.qualified):
             return True
         if any(name in targets for targets in self.aliases.values()):
+            return True
+        if self.namespace_alias_forms(name):
             return True
         top = change.local_name.split('.')[0]
         outer = f'{change.namespace}.{top}' if change.namespace else top
@@ -511,6 +529,7 @@ class _ModFile:
         if change.namespace in self.imports and '.' not in change.local_name:
             tokens.add(change.local_name)
         tokens.update(q for q in self.qualified if q == name)
+        tokens.update(self.namespace_alias_forms(name))
         # A fully qualified chain such as Ns.Type.Member.Call() names Member directly.
         members = {q[len(name) + 1:].split('.')[0] for q in self.qualified
                    if q.startswith(name + '.')}

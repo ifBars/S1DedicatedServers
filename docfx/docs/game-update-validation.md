@@ -27,8 +27,9 @@ For every archive revision after the baseline, the watcher:
    types: Harmony patch targets (including class-level `[HarmonyPatch(typeof(T))]`
    with method-level names), `___field` injections, typed reflection lookups
    (`AccessTools.*`, `typeof(T).GetMethod(...)`, `SafeReflection.Find*`),
-   `nameof(T.Member)`, qualified member access through `using` aliases, namespace
-   imports, and `Il2CppScheduleOne` names.
+   `nameof(T.Member)`, qualified member access through `using` aliases of types
+   and namespaces (`S1Persistence.LoadManager`), namespace imports, and
+   `Il2CppScheduleOne` names.
 3. Cross-references the two and classifies each changed game type the mod uses:
 
 | Severity | Meaning |
