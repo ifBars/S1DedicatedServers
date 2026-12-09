@@ -425,12 +425,17 @@ class AssessmentTests(unittest.TestCase):
 
 
 class FakeGitHub:
-    def __init__(self, comments=()):
+    def __init__(self, comments=(), current=None):
         self.calls = []
         self._comments = list(comments)
+        self._current = current
 
     def comments(self, number):
         return self._comments
+
+    def issue(self, number):
+        self.calls.append(('issue', number))
+        return self._current
 
     def __getattr__(self, name):
         def record(*args):
@@ -549,6 +554,15 @@ class VersionIssueTests(unittest.TestCase):
         watch.sync_series(CONFIG, update([self.f4], watch.parse_state(issue['body'])), issue, github,
                           False, self.quiet)
         self.assertEqual(1, len(github.named('comment')))
+
+    def test_first_build_on_the_default_branch_names_this_project(self):
+        issue = issue_for(update([self.f3]))
+        live = build('0.4.8f7', 'b7' * 20, 'b6' * 20, branch='alternate')
+        github = FakeGitHub()
+        watch.sync_series(CONFIG, update([live], watch.parse_state(issue['body'])), issue, github,
+                          False, self.quiet)
+        self.assertIn('Plan the stable S1DS release', github.named('comment')[0][2])
+        self.assertIn('Plan the stable S1DS release', github.named('update_issue')[0][2]['body'])
 
     def test_dry_run_writes_nothing(self):
         class Refuse:

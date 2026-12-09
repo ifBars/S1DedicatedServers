@@ -100,6 +100,7 @@ def configure(config):
 # Usage kinds that tie a specific member to a game type.
 KIND_TEXT = {
     'harmony': 'Harmony patch target',
+    'harmony-signature': 'Harmony patch target (explicit parameter types)',
     'reflection': 'reflection lookup',
     'field-injection': 'Harmony `___field` injection',
     'by-name': 'by-name reflection (receiver type inferred)',
@@ -108,6 +109,7 @@ KIND_TEXT = {
 STRONG_KINDS = tuple(KIND_TEXT)
 # Usage kinds that resolve a member by name alone, so a new overload makes them ambiguous.
 NAME_LOOKUP_KINDS = ('harmony', 'reflection')
+HARMONY_KINDS = ('harmony', 'harmony-signature')
 
 
 def run(*args, cwd=None, data=None):
@@ -491,13 +493,18 @@ class _ModFile:
                 target, owner = None, patch_class
             arguments = match.group(1) or ''
             patched = _TYPEOF.search(arguments)
-            member = _MEMBER_ARG.search(arguments[patched.end():] if patched else arguments)
+            scope = arguments[patched.end():] if patched else arguments
+            member = _MEMBER_ARG.search(scope)
             name = member and (member.group(1) or member.group(2))
+            # Parameter types after the member name select one overload, so a new overload
+            # cannot make the patch ambiguous.
+            rest = scope[member.end():] if member else ''
+            kind = 'harmony-signature' if name and _TYPEOF.search(rest) else 'harmony'
             if patched:
                 target = patched.group(1)
-                self.typed.add((target, name, 'harmony') if name else (target, None, 'harmony'))
+                self.typed.add((target, name, kind) if name else (target, None, 'harmony'))
             elif name and target:
-                self.typed.add((target, name, 'harmony'))
+                self.typed.add((target, name, kind))
             elif not arguments.strip():
                 target = None  # Bare [HarmonyPatch]: targets come from TargetMethods().
             scopes.append((match.start(), target, owner))
@@ -574,7 +581,7 @@ class _ModFile:
         return found
 
     def patches(self, change):
-        return any(kind == 'harmony' and change.source_name in self.candidates(token)
+        return any(kind in HARMONY_KINDS and change.source_name in self.candidates(token)
                    for token, _, kind in self.typed)
 
     def mentions(self, member):
@@ -677,7 +684,7 @@ def assess(change, index):
         return None
     patched = any(mod_file.patches(change) for mod_file in files)
     uses = set().union(*(mod_file.uses(change) for mod_file in files))
-    patched_members = sorted({use.member for use in uses if use.kind == 'harmony'})
+    patched_members = sorted({use.member for use in uses if use.kind in HARMONY_KINDS})
     findings = []
     for member in change.members:
         if member.change == 'added':
@@ -818,6 +825,25 @@ def history(branch, directory, ref):
         builds.append(Build(branch, revision, (parents.split() or [EMPTY_TREE])[0], date,
                             label or '', series))
     return builds
+
+
+def newest_build(builds, histories):
+    """The newest build by game build number, then date, independent of branch order.
+
+    Archive commits without a version label take the number of the last labelled build
+    before them on their branch. Full ties keep the input order (the last one wins).
+    """
+    def build_number(build):
+        number = 0
+        for item in histories.get(build.branch, []):
+            match = BUILD.match(item.label or '')
+            if match and item.series == build.series:
+                number = int(match.group(2) or 0)
+            if item.revision == build.revision:
+                break
+        return number
+    candidates = [build for build in builds if build.branch in histories]
+    return sorted(candidates, key=lambda build: (build_number(build), build.date))[-1]         if candidates else None
 
 
 def series_bounds(builds, series):
@@ -1066,6 +1092,7 @@ class SeriesUpdate:
     anchor: str = ''  # label of the anchor build (for example '0.4.7f12')
     port_branch: str = ''
     port_pr: dict = None
+    newest: object = None  # the newest build across branches; defaults to the last one
     announced: set = field(default_factory=set)  # build keys a legacy issue already reported
     superseded: list = field(default_factory=list)  # open legacy issues to fold into this one
 
@@ -1080,7 +1107,7 @@ class SeriesUpdate:
 
     @property
     def latest(self):
-        return self.builds[-1]
+        return self.newest or self.builds[-1]
 
 
 def _state_comment(update):
@@ -1136,6 +1163,11 @@ def _checklist(config, update):
             for item in config.get('checklist', [])]
 
 
+def _default_branches(config):
+    return {name for name in config['branches']
+            if _branch(config, name).get('channel') == 'default'}
+
+
 def render_issue(config, update, previous_body='', level=0):
     """Render the issue body. ``level=None`` renders the uncapped artifact report."""
     context, latest = update.context, update.latest
@@ -1170,6 +1202,11 @@ def render_issue(config, update, previous_body='', level=0):
     lines += [f'| {severity_title(s)} | {counts[i]} |' for i, s in enumerate(SEVERITIES)]
     if context.run_url:
         lines.append(f'| Full report | [workflow run artifacts]({context.run_url}) |')
+    live = [build for build in update.builds if build.branch in _default_branches(config)]
+    if live:
+        lines += ['', '> [!IMPORTANT]', f'> {update.series} reached the default game branch '
+                  f'({_code(live[0].branch)}) with {_code(live[0].name)}. Plan the stable {PROJECT} '
+                  'release (see the checklist).']
     lines += ['', '### Builds', '', *_builds_table(update, config),
               '### Port notes', '', NOTES_START, notes_section(previous_body), NOTES_END, '',
               *TRIAGE_NOTE,
@@ -1336,6 +1373,9 @@ class GitHub:
         return json.loads(self.api('gh', 'api', f'repos/{self.repository}/issues', '--method', 'POST',
                                    '--input', '-', data=json.dumps(item)) or '{}')
 
+    def issue(self, number):
+        return json.loads(self.api('gh', 'api', f'repos/{self.repository}/issues/{number}') or '{}')
+
     def update_issue(self, number, fields):
         self.api('gh', 'api', f'repos/{self.repository}/issues/{number}', '--method', 'PATCH',
                  '--input', '-', data=json.dumps(fields))
@@ -1421,8 +1461,7 @@ def sync_series(config, update, issue, github, dry_run, log=print):
     breaking_new = any(build.counts[0] for build in update.new)
     reopen = (issue.get('state') == 'closed' and breaking_new
               and config.get('reopen_on_breaking', True))
-    default_branches = {name for name in config['branches']
-                        if _branch(config, name).get('channel') == 'default'}
+    default_branches = _default_branches(config)
     seen_default = any(build.branch in default_branches for build in update.tracked)
     posted = set()
     if not dry_run and update.new:
@@ -1446,18 +1485,31 @@ def sync_series(config, update, issue, github, dry_run, log=print):
                         'branch': build.branch}))
         if not dry_run:
             github.comment(number, body)
+    if not dry_run:
+        # Labels go before the body: the body records the builds as processed, so a failed
+        # label call must leave them pending for the next run.
+        missing = [label for label in labels if label not in
+                   {item.get('name') for item in issue.get('labels', [])}]
+        if missing:
+            github.ensure_labels(missing)
+            github.add_labels(number, missing)
+        # Analysis can take minutes; re-read so checklist ticks and notes made meanwhile are
+        # kept. The issues API has no conditional update, so a small window remains.
+        previous = (github.issue(number) or issue).get('body') or ''
     body = _fit(lambda level: render_issue(config, update, previous, level), ISSUE_BODY_LIMIT)
+    if NOTES_END not in body:
+        # Truncation cut into the port notes. Writing would lose them, so leave the issue as
+        # it is; the builds stay pending and their comments are deduplicated on the rerun.
+        log(json.dumps({'action': 'skip-update', 'issue': number,
+                        'reason': 'port notes too long to fit the issue body; shorten them'}))
+        print(f'warning: issue #{number} not updated: shorten its port notes')
+        return 'skipped (port notes too long)'
     fields = {'title': title, 'body': body}
     if reopen:
         fields['state'] = 'open'
     log(json.dumps({'action': 'update', 'issue': number, 'title': title, 'reopen': reopen}))
     if not dry_run:
         github.update_issue(number, fields)
-        missing = [label for label in labels if label not in
-                   {item.get('name') for item in issue.get('labels', [])}]
-        if missing:
-            github.ensure_labels(missing)
-            github.add_labels(number, missing)
     for old in update.superseded:
         log(json.dumps({'action': 'close superseded', 'issue': old['number'], 'into': number}))
         if not dry_run:
@@ -1499,6 +1551,10 @@ def pending_builds(directory, branch, baseline, builds, inclusive=False):
     """Builds after ``baseline`` (from it, if ``inclusive``) on one branch, oldest first."""
     # A rewritten branch must be investigated instead of silently resetting its baseline.
     run('git', 'merge-base', '--is-ancestor', baseline, f'refs/watch/{branch}', cwd=directory)
+    if inclusive:
+        full = run('git', 'rev-parse', '--verify', f'{baseline}^{{commit}}', cwd=directory)
+        if full not in {build.revision for build in builds}:
+            raise SystemExit(f'WATCH_FROM {baseline} is not on the first-parent history of {branch}')
     excluded = f'{baseline}^@' if inclusive else baseline
     wanted = set(run('git', 'rev-list', '--first-parent', f'refs/watch/{branch}', '--not', excluded,
                      cwd=directory).split())
@@ -1539,9 +1595,10 @@ def main():
             for build in pending_builds(archive, branch, baseline, histories[branch], replay):
                 pending.setdefault(build.series, []).append(build)
         if refresh:
-            for series, issue in existing.items():
-                if any(series_bounds(builds, series) for builds in histories.values()):
-                    pending.setdefault(series, [])
+            # Refresh only re-renders existing issues. Pending builds stay unrecorded so
+            # the next normal run still comments on them and creates missing issues.
+            pending = {series: [] for series in existing
+                       if any(series_bounds(builds, series) for builds in histories.values())}
 
         for series in sorted(pending, key=version_key):
             issue = existing.get(series)
@@ -1568,8 +1625,7 @@ def main():
                 build.context = Context(config['repository'], build.branch, build.revision,
                                         build.parent, repository, index.revision, index.ref, run_url)
             # The whole-version report follows the branch of the newest build.
-            ordered = [b for b in (tracked + new) if b.branch in histories]
-            primary = (new or ordered or [None])[-1]
+            primary = newest_build(tracked + new, histories)
             if primary is None:
                 continue
             anchor, first, latest = series_bounds(histories[primary.branch], series)
@@ -1580,7 +1636,8 @@ def main():
                               anchor_revision, repository, index.revision, index.ref, run_url)
             update = SeriesUpdate(series, new, tracked, cumulative, context,
                                   anchor.label if anchor else '', port,
-                                  github.pull_for(port) if port else None, announced, superseded)
+                                  github.pull_for(port) if port else None, primary,
+                                  announced, superseded)
             # Stage the artifacts first: a failed write leaves the issue untouched for a rerun.
             if report_dir:
                 folder = Path(report_dir)
