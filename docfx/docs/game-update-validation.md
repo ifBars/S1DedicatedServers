@@ -41,8 +41,11 @@ The version issue lists every earlier issue with its count of unticked checklist
 items under *Earlier per-build issues*. Later runs keep closing any earlier issue
 that is still open, so a failed close is retried without a second comment.
 
-The watcher script is shared with S1API (`.github/scripts/game_update_watch.py`
-there); only the configuration differs. Keep the two copies identical.
+The workflow calls the shared
+[`ifBars/s1-game-update-watcher`](https://github.com/ifBars/s1-game-update-watcher)
+action at `@v1`, which S1API uses too; only the configuration differs. Engine
+fixes and the watcher's tests live there, including this project's suite, which
+runs against a copy of this config (`tests/fixtures/s1ds.json`).
 
 ### What a report contains
 
@@ -165,14 +168,15 @@ require this summary through branch protection; this change does not alter rules
 Run locally from the repository root:
 
 ```powershell
-python -m unittest discover -s tests/ArchiveWatcherTests -v
+python -m unittest discover -s tests/WorkflowGateTests -v
 ./scripts/ci/Run-RegressionTests.ps1
+# Archive watcher dry run, with ifBars/s1-game-update-watcher checked out next to this repo:
 $env:GH_REPO = 'ifBars/S1DedicatedServers'
 $env:WATCH_DRY_RUN = 'true'
 $env:WATCH_REPORT_DIR = 'game-update-reports'   # optional: write full reports
 # Optional replay of a past update:
 # $env:WATCH_BRANCH = 'alternate'; $env:WATCH_FROM = '<archive revision>'
-python scripts/ci/game_update_watch.py
+python ../s1-game-update-watcher/src/game_update_watch.py
 ```
 
 The dry run reads GitHub with the authenticated `gh` CLI and prints the issue
