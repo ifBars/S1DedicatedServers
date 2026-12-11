@@ -234,14 +234,14 @@ namespace DedicatedServerMod.Shared.Patches
                 return true;
             }
 
-            if (__instance?.wheels == null || __instance.wheels.Count == 0)
+            if (__instance?.Wheels == null || __instance.Wheels.Count == 0)
             {
                 return false;
             }
 
-            for (int i = 0; i < __instance.wheels.Count; i++)
+            for (int i = 0; i < __instance.Wheels.Count; i++)
             {
-                WheelType wheel = __instance.wheels[i];
+                WheelType wheel = __instance.Wheels[i];
                 if (wheel == null)
                 {
                     continue;

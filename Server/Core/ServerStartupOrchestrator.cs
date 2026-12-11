@@ -209,21 +209,23 @@ namespace DedicatedServerMod.Server.Core
                 InstanceFinder.NetworkManager.ClientManager.StopConnection();
 
             loadManager.onPreSceneChange?.Invoke();
-            var cleanUpMethod = typeof(LoadManager).GetMethod("CleanUp", BindingFlags.NonPublic | BindingFlags.Instance);
-            cleanUpMethod?.Invoke(loadManager, null);
+            // Native StartGame calls the private static LoadManager.CleanUp here. The dedicated server loads
+            // once per process, so those statics are still empty; the previous instance-bound reflection never
+            // resolved the static method either. Calling it now would also clear Player.onPlayerSpawned and other
+            // delegates that mods subscribe to at startup (game 0.4.8 added those to CleanUp), so it stays skipped.
 
             var defaultScene = networkManager.gameObject.GetComponent<DefaultScene>();
             defaultScene?.SetOnlineScene("Main");
 
             // Step 3: Load Main scene
             DebugLog.Info("Loading Main scene");
-            loadManager.LoadStatus = LoadManager.ELoadStatus.LoadingScene;
+            loadManager.LoadStatus = ELoadStatus.LoadingScene;
             var sceneLoad = SceneManager.LoadSceneAsync("Main");
             while (!sceneLoad.isDone)
                 yield return new WaitForEndOfFrame();
 
             DebugLog.Info("Main scene loaded");
-            loadManager.LoadStatus = LoadManager.ELoadStatus.Initializing;
+            loadManager.LoadStatus = ELoadStatus.Initializing;
 
             // Ensure default quests are registered before save data loads
             TryRegisterDefaultQuestsWithGuidManager();
@@ -299,7 +301,7 @@ namespace DedicatedServerMod.Server.Core
             TryHandleExistingLoopbackPlayer();
 
             // Native host flow guarantees Player.Local before loading persistence data.
-            loadManager.LoadStatus = LoadManager.ELoadStatus.SpawningPlayer;
+            loadManager.LoadStatus = ELoadStatus.SpawningPlayer;
             DebugLog.StartupDebug("Waiting for loopback local player spawn");
             float localPlayerTimeout = 30f;
             float localPlayerElapsed = 0f;
@@ -322,12 +324,12 @@ namespace DedicatedServerMod.Server.Core
 
             // Step 6: Load save data
             DebugLog.Info("Loading save data");
-            loadManager.LoadStatus = LoadManager.ELoadStatus.LoadingData;
+            loadManager.LoadStatus = ELoadStatus.LoadingData;
             yield return MelonCoroutines.Start(LoadSaveData(loadManager, shouldBootstrapFreshQuests));
 
             // Step 7: Finalize
             DebugLog.StartupDebug("Finalizing server initialization");
-            loadManager.LoadStatus = LoadManager.ELoadStatus.None;
+            loadManager.LoadStatus = ELoadStatus.None;
             loadManager.IsLoading = false;
             loadManager.IsGameLoaded = true;
 
@@ -603,7 +605,7 @@ namespace DedicatedServerMod.Server.Core
                     questToBootstrap.SetIsTracked(tracked: true);
                 }
 
-                DebugLog.Info($"Bootstrapped fresh save quest '{questToBootstrap.GetQuestTitle()}' using mode '{bootstrapMode}'.");
+                DebugLog.Info($"Bootstrapped fresh save quest '{questToBootstrap.DisplayTitle}' using mode '{bootstrapMode}'.");
             }
             catch (Exception ex)
             {
@@ -655,8 +657,9 @@ namespace DedicatedServerMod.Server.Core
                     continue;
                 }
 
+                // Game 0.4.8 localizes quest titles, so match against the English source title.
                 if ((!string.IsNullOrWhiteSpace(typeNameFragment) && quest.GetType().Name.Contains(typeNameFragment, StringComparison.Ordinal))
-                    || string.Equals(quest.GetQuestTitle(), questTitle, StringComparison.Ordinal))
+                    || string.Equals(quest.EnglishTitle, questTitle, StringComparison.Ordinal))
                 {
                     return quest;
                 }
@@ -741,7 +744,7 @@ namespace DedicatedServerMod.Server.Core
                     if (firstQuest != null && firstQuest.State == EQuestState.Inactive)
                     {
                         firstQuest.Begin(network: true);
-                        DebugLog.StartupDebug($"Initialized quest: {firstQuest.GetQuestTitle()}");
+                        DebugLog.StartupDebug($"Initialized quest: {firstQuest.DisplayTitle}");
                     }
                 }
 
