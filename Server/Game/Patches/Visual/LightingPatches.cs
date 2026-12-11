@@ -85,19 +85,23 @@ namespace DedicatedServerMod.Server.Game.Patches.Visual
     /// <summary>
     /// Disables police light cycling and siren-driven visual updates on dedicated headless servers.
     /// </summary>
-    [HarmonyPatch(typeof(PoliceLightType), "SetIsOn")]
-    internal static class PoliceLightSetIsOnPatches
+    /// <remarks>
+    /// Vehicle pursuits write <c>PoliceLight.IsOn</c> directly, and <c>Update</c> starts the siren and light
+    /// cycle from it, so the component is switched off there. The former <c>SetIsOn</c> target is a one-line
+    /// setter that IL2CPP folds into a native body shared with over 100 unrelated methods, so it must not be
+    /// detoured. <c>IsOn</c> keeps the value pursuit logic sets; only server-local presentation stops.
+    /// </remarks>
+    [HarmonyPatch(typeof(PoliceLightType), "Update")]
+    internal static class PoliceLightUpdatePatches
     {
-        private static bool Prefix(PoliceLightType __instance, ref bool isOn)
+        private static bool Prefix(PoliceLightType __instance)
         {
             if (!DedicatedServerPatchCommon.IsDedicatedHeadlessServer() || __instance == null)
             {
                 return true;
             }
 
-            __instance.IsOn = false;
             __instance.enabled = false;
-            isOn = false;
             return false;
         }
     }
