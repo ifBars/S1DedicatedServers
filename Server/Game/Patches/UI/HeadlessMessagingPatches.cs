@@ -32,6 +32,7 @@ namespace DedicatedServerMod.Server.Game.Patches.UI
     /// </summary>
     internal static class HeadlessMessagingPatchState
     {
+        // Matches the history cap in native MSGConversation.SendMessage and SendMessageChain.
         private const int MaxMessageHistory = 10;
 
         internal static bool ShouldBypassPhoneUi()
@@ -46,20 +47,16 @@ namespace DedicatedServerMod.Server.Game.Patches.UI
                 return;
             }
 
-            if (message.messageId == -1)
-            {
-                message.messageId = UnityEngine.Random.Range(int.MinValue, int.MaxValue);
-            }
-
+            // Game 0.4.8 assigns message IDs in the Message constructor and saves conversations through
+            // NPC save data without a dirty flag, so only the native duplicate check and history cap remain.
             MessageListType history = conversation._messageHistory;
-            if (ContainsMessage(history, message.messageId))
+            if (ContainsMessage(history, message.Id))
             {
                 return;
             }
 
             history.Add(message);
             TrimMessageHistory(history);
-            conversation.HasChanged = true;
         }
 
         internal static void ApplyIncomingMessageChain(MSGConversationType conversation, MessageChainType chain)
@@ -69,27 +66,20 @@ namespace DedicatedServerMod.Server.Game.Patches.UI
                 return;
             }
 
-            if (chain.id == -1)
-            {
-                chain.id = UnityEngine.Random.Range(int.MinValue, int.MaxValue);
-            }
-
             MessageChainListType chainHistory = conversation._messageChainHistory;
-            if (ContainsMessageChain(chainHistory, chain.id))
+            if (ContainsMessageChain(chainHistory, chain.Id))
             {
                 return;
             }
 
             chainHistory.Add(chain);
             MessageListType messageHistory = conversation._messageHistory;
-            for (int i = 0; i < chain.Messages.Count; i++)
+            MessageListType chainMessages = chain.ConvertToIndividualMessages();
+            for (int i = 0; i < chainMessages.Count; i++)
             {
-                bool isLastMessage = i == chain.Messages.Count - 1;
-                messageHistory.Add(new MessageType(chain.Messages[i], MessageType.ESenderType.Other, isLastMessage));
+                messageHistory.Add(chainMessages[i]);
                 TrimMessageHistory(messageHistory);
             }
-
-            conversation.HasChanged = true;
         }
 
         internal static void ApplyResponses(MSGConversationType conversation, ResponseListType responses)
@@ -100,7 +90,6 @@ namespace DedicatedServerMod.Server.Game.Patches.UI
             }
 
             conversation.currentResponses = responses ?? new ResponseListType();
-            conversation.HasChanged = true;
             conversation.onResponsesShown?.Invoke();
         }
 
@@ -132,7 +121,6 @@ namespace DedicatedServerMod.Server.Game.Patches.UI
             }
 
             conversation.currentResponses.Clear();
-            conversation.HasChanged = true;
 
             if (network)
             {
@@ -147,20 +135,22 @@ namespace DedicatedServerMod.Server.Game.Patches.UI
                 return;
             }
 
-            if (!response.disableDefaultResponseBehaviour)
+            // Mirrors the local (non-network) branch of native ResponseChosen without the phone UI calls.
+            if (response.DisableDefaultResponseBehaviour)
             {
-                ClearResponses(conversation);
+                response.Chosen();
+                return;
             }
 
-            response.callback?.Invoke();
-            conversation.HasChanged = true;
+            ClearResponses(conversation);
+            response.Chosen();
         }
 
         private static bool ContainsMessage(MessageListType messages, int messageId)
         {
             for (int i = 0; i < messages.Count; i++)
             {
-                if (messages[i].messageId == messageId)
+                if (messages[i].Id == messageId)
                 {
                     return true;
                 }
@@ -173,7 +163,7 @@ namespace DedicatedServerMod.Server.Game.Patches.UI
         {
             for (int i = 0; i < chains.Count; i++)
             {
-                if (chains[i].id == chainId)
+                if (chains[i].Id == chainId)
                 {
                     return true;
                 }
@@ -299,14 +289,15 @@ namespace DedicatedServerMod.Server.Game.Patches.UI
     [HarmonyPatch(typeof(MSGConversationType), "ResponseChosen")]
     internal static class MSGConversationResponseChosenHeadlessPatches
     {
-        private static bool Prefix(MSGConversationType __instance, ResponseType r, bool network)
+        // Harmony binds by name: game 0.4.8 renamed this parameter from r to response.
+        private static bool Prefix(MSGConversationType __instance, ResponseType response, bool network)
         {
             if (!HeadlessMessagingPatchState.ShouldBypassPhoneUi() || network)
             {
                 return true;
             }
 
-            HeadlessMessagingPatchState.ApplyResponseChosen(__instance, r);
+            HeadlessMessagingPatchState.ApplyResponseChosen(__instance, response);
             return false;
         }
     }
