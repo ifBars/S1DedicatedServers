@@ -237,15 +237,15 @@ namespace DedicatedServerMod.Server.Core
 
             TryDisableHeadlessAutoStart(networkManager.ServerManager);
 
-            // Step 4: Start FishNet server via ServerManager (ensures Multipass TransportIdData registration)
+            // Step 4: Start the FishNet server transports
             if (InstanceFinder.IsServer)
             {
-                DebugLog.StartupDebug("Server already running, skipping ServerManager.StartConnection()");
+                DebugLog.StartupDebug("Server already running, skipping server transport startup");
             }
             else
             {
-                DebugLog.Info("Starting FishNet server (via ServerManager)");
-                networkManager.ServerManager.StartConnection();
+                DebugLog.Info("Starting FishNet server transports");
+                StartServerTransports(multipass);
             }
             float timeout = 10f, elapsed = 0f;
             while (!InstanceFinder.IsServer && elapsed < timeout)
@@ -345,6 +345,35 @@ namespace DedicatedServerMod.Server.Core
 
             // Notify API mods: server started
             ModManager.NotifyServerStarted();
+        }
+
+        /// <summary>
+        /// Starts every Multipass server transport except the Unity Relay transport. The relay cannot start without
+        /// a relay allocation, and its immediate Stopped event makes FishNet's DefaultScene load the offline (Menu)
+        /// scene, which unloads Main and every game manager before save data loads.
+        /// </summary>
+        private static void StartServerTransports(Multipass multipass)
+        {
+#if IL2CPP
+            // The interop IList<T> wrapper exposes no Count; the backing List<T> does.
+            var transports = multipass._transports;
+#else
+            var transports = multipass.Transports;
+#endif
+            for (int i = 0; i < transports.Count; i++)
+            {
+                Transport transport = transports[i];
+                if (MultipassTransportResolver.IsRelayTransport(transport))
+                {
+                    DebugLog.StartupDebug($"Skipping Unity Relay server transport (index {i}); dedicated servers accept direct connections only.");
+                    continue;
+                }
+
+                if (!multipass.StartConnection(true, i))
+                {
+                    DebugLog.Warning($"Server transport at index {i} did not start.");
+                }
+            }
         }
 
         private static void TrySetClientTransport(Multipass multipass, Transport transport)

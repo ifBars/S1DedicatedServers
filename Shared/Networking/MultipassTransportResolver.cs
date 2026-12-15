@@ -14,6 +14,28 @@ namespace DedicatedServerMod.Shared.Networking
     /// </summary>
     internal static class MultipassTransportResolver
     {
+        // Game 0.4.8 adds a Unity Relay transport to Multipass for join-code sessions.
+        private const string RelayTransportTypeName = "FishNet.Transporting.UTP.UnityTransport";
+
+        /// <summary>
+        /// Returns whether the transport is the Unity Relay transport, which can only start after a relay
+        /// allocation and therefore stops immediately when started on a dedicated server.
+        /// </summary>
+        internal static bool IsRelayTransport(Transport transport)
+        {
+            if (transport == null)
+            {
+                return false;
+            }
+
+#if IL2CPP
+            string typeName = transport.GetIl2CppType()?.FullName;
+#else
+            string typeName = transport.GetType().FullName;
+#endif
+            return string.Equals(typeName, RelayTransportTypeName, System.StringComparison.Ordinal);
+        }
+
         internal static bool TryResolve(Transport transport, out Multipass multipass)
         {
             multipass = transport as Multipass;
