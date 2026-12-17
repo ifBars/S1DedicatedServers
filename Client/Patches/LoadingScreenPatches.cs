@@ -1,10 +1,8 @@
 using HarmonyLib;
 using DedicatedServerMod.Utils;
 #if IL2CPP
-using Il2CppScheduleOne.Persistence;
 using Il2CppScheduleOne.UI;
 #else
-using ScheduleOne.Persistence;
 using ScheduleOne.UI;
 #endif
 
@@ -16,19 +14,31 @@ namespace DedicatedServerMod.Client.Patches
     [HarmonyPatch]
     internal static class LoadingScreenPatches
     {
+        private const string HoldStatusText = "Verifying server requirements...";
+
         internal static void Initialize()
         {
             DebugLog.StartupDebug("LoadingScreen patches initialized (using attribute-based patching)");
         }
 
-        [HarmonyPatch(typeof(LoadManager), nameof(LoadManager.GetLoadStatusText))]
+        /// <summary>
+        /// Replaces the status line while the screen is held open.
+        /// </summary>
+        /// <remarks>
+        /// Game 0.4.8 moved the status text to the private <c>LoadingScreen.GetLoadStatusText</c>, which only
+        /// <c>Update</c> calls. Patching <c>Update</c> instead keeps the override working on IL2CPP even if
+        /// the private helper is inlined there.
+        /// </remarks>
+        [HarmonyPatch(typeof(LoadingScreen), "Update")]
         [HarmonyPostfix]
-        private static void GetLoadStatusTextPostfix(ref string __result)
+        private static void UpdatePostfix(LoadingScreen __instance)
         {
-            if (ShouldHoldLoadingScreen())
+            if (!ShouldHoldLoadingScreen() || __instance == null || !__instance.IsOpen || __instance.LoadStatusLabel == null)
             {
-                __result = "Verifying server requirements...";
+                return;
             }
+
+            __instance.LoadStatusLabel.text = HoldStatusText;
         }
 
         [HarmonyPatch(typeof(LoadingScreen), nameof(LoadingScreen.Close))]

@@ -11,6 +11,7 @@ using DriveFlagsType = Il2CppScheduleOne.Vehicles.AI.DriveFlags;
 using PoliceStationType = Il2CppScheduleOne.Map.PoliceStation;
 using PoliceOfficerType = Il2CppScheduleOne.Police.PoliceOfficer;
 using PlayerCrimeDataType = Il2CppScheduleOne.PlayerScripts.PlayerCrimeData;
+using PursuitLevelType = Il2CppScheduleOne.Law.EPursuitLevel;
 using PlayerType = Il2CppScheduleOne.PlayerScripts.Player;
 using PursuitBehaviourType = Il2CppScheduleOne.NPCs.Behaviour.PursuitBehaviour;
 using VehiclePursuitBehaviourType = Il2CppScheduleOne.NPCs.Behaviour.VehiclePursuitBehaviour;
@@ -22,6 +23,7 @@ using DriveFlagsType = ScheduleOne.Vehicles.AI.DriveFlags;
 using PoliceStationType = ScheduleOne.Map.PoliceStation;
 using PoliceOfficerType = ScheduleOne.Police.PoliceOfficer;
 using PlayerCrimeDataType = ScheduleOne.PlayerScripts.PlayerCrimeData;
+using PursuitLevelType = ScheduleOne.Law.EPursuitLevel;
 using PlayerType = ScheduleOne.PlayerScripts.Player;
 using PursuitBehaviourType = ScheduleOne.NPCs.Behaviour.PursuitBehaviour;
 using VehiclePursuitBehaviourType = ScheduleOne.NPCs.Behaviour.VehiclePursuitBehaviour;
@@ -47,8 +49,8 @@ namespace DedicatedServerMod.Server.Game.Patches.Gameplay
         internal static bool ShouldRunServerAuthority(PlayerCrimeDataType crimeData)
         {
             return crimeData != null
-                && ShouldRunForPlayer(crimeData.Player)
-                && !crimeData.Player.IsOwner;
+                && ShouldRunForPlayer(crimeData._player)
+                && !crimeData._player.IsOwner;
         }
 
         internal static bool IsInvalidPursuitTarget(PlayerType player)
@@ -57,7 +59,7 @@ namespace DedicatedServerMod.Server.Game.Patches.Gameplay
                 || player.CrimeData == null
                 || player.IsArrested
                 || player.IsUnconscious
-                || player.CrimeData.CurrentPursuitLevel == PlayerCrimeDataType.EPursuitLevel.None;
+                || player.CrimeData.CurrentPursuitLevel == PursuitLevelType.None;
         }
 
         internal static bool IsInvalidOrDisconnectedTarget(PlayerType player)
@@ -80,7 +82,7 @@ namespace DedicatedServerMod.Server.Game.Patches.Gameplay
 
                 return player.IsArrested
                     || player.IsUnconscious
-                    || player.CrimeData.CurrentPursuitLevel == PlayerCrimeDataType.EPursuitLevel.None;
+                    || player.CrimeData.CurrentPursuitLevel == PursuitLevelType.None;
             }
             catch
             {
@@ -182,41 +184,41 @@ namespace DedicatedServerMod.Server.Game.Patches.Gameplay
                 return;
             }
 
-            PlayerCrimeDataType.EPursuitLevel level = crimeData.CurrentPursuitLevel;
-            if (level == PlayerCrimeDataType.EPursuitLevel.None)
+            PursuitLevelType level = crimeData.CurrentPursuitLevel;
+            if (level == PursuitLevelType.None)
             {
                 return;
             }
 
-            if (level != PlayerCrimeDataType.EPursuitLevel.Lethal && crimeData.TimeSinceSighted <= 1f)
+            if (level != PursuitLevelType.Lethal && crimeData.TimeSinceSighted <= 1f)
             {
-                if (level == PlayerCrimeDataType.EPursuitLevel.Arresting && crimeData.CurrentPursuitLevelDuration > 25f)
+                if (level == PursuitLevelType.Arresting && crimeData.CurrentPursuitLevelDuration > 25f)
                 {
                     crimeData.Escalate();
                     level = crimeData.CurrentPursuitLevel;
                 }
-                else if (level == PlayerCrimeDataType.EPursuitLevel.NonLethal && crimeData.CurrentPursuitLevelDuration > 120f)
+                else if (level == PursuitLevelType.NonLethal && crimeData.CurrentPursuitLevelDuration > 120f)
                 {
                     crimeData.Escalate();
                     level = crimeData.CurrentPursuitLevel;
                 }
             }
 
-            if (level != PlayerCrimeDataType.EPursuitLevel.None && crimeData.TimeSinceSighted > GetSearchTime(level) + 3f)
+            if (level != PursuitLevelType.None && crimeData.TimeSinceSighted > GetSearchTime(level) + 3f)
             {
                 // Dedicated has no authoritative local-player audio path to preserve here.
-                crimeData.SetPursuitLevel(PlayerCrimeDataType.EPursuitLevel.None);
+                crimeData.SetPursuitLevel(PursuitLevelType.None);
             }
         }
 
-        private static float GetSearchTime(PlayerCrimeDataType.EPursuitLevel level)
+        private static float GetSearchTime(PursuitLevelType level)
         {
             return level switch
             {
-                PlayerCrimeDataType.EPursuitLevel.Investigating => 60f,
-                PlayerCrimeDataType.EPursuitLevel.Arresting => 25f,
-                PlayerCrimeDataType.EPursuitLevel.NonLethal => 30f,
-                PlayerCrimeDataType.EPursuitLevel.Lethal => 40f,
+                PursuitLevelType.Investigating => 60f,
+                PursuitLevelType.Arresting => 25f,
+                PursuitLevelType.NonLethal => 30f,
+                PursuitLevelType.Lethal => 40f,
                 _ => 0f
             };
         }
@@ -431,19 +433,19 @@ namespace DedicatedServerMod.Server.Game.Patches.Gameplay
     [HarmonyPatch(typeof(PlayerCrimeDataType), nameof(PlayerCrimeDataType.SetPursuitLevel))]
     internal static class PlayerCrimeDataSetPursuitLevelPatches
     {
-        private static void Postfix(PlayerCrimeDataType __instance, PlayerCrimeDataType.EPursuitLevel level)
+        private static void Postfix(PlayerCrimeDataType __instance, PursuitLevelType level)
         {
-            if (!DedicatedServerPatchCommon.IsDedicatedHeadlessServer() || !InstanceFinderType.IsServer || __instance?.Player == null)
+            if (!DedicatedServerPatchCommon.IsDedicatedHeadlessServer() || !InstanceFinderType.IsServer || __instance?._player == null)
             {
                 return;
             }
 
-            if (level != PlayerCrimeDataType.EPursuitLevel.None)
+            if (level != PursuitLevelType.None)
             {
                 return;
             }
 
-            DedicatedPolicePursuitAuthority.ClearPoliceTargeting(__instance.Player);
+            DedicatedPolicePursuitAuthority.ClearPoliceTargeting(__instance._player);
         }
     }
 
@@ -467,7 +469,7 @@ namespace DedicatedServerMod.Server.Game.Patches.Gameplay
                 || targetPlayer.IsArrested
                 || DedicatedServerPatchCommon.IsGhostOrLoopbackPlayer(targetPlayer)
                 || targetPlayer.CrimeData == null
-                || targetPlayer.CrimeData.CurrentPursuitLevel == PlayerCrimeDataType.EPursuitLevel.None)
+                || targetPlayer.CrimeData.CurrentPursuitLevel == PursuitLevelType.None)
             {
                 return;
             }
@@ -551,7 +553,7 @@ namespace DedicatedServerMod.Server.Game.Patches.Gameplay
                 || !__instance.Active
                 || visionEventReceipt == null
                 || visionEventReceipt.Target != __instance.Target.NetworkObject
-                || __instance.Target.CrimeData.CurrentPursuitLevel != PlayerCrimeDataType.EPursuitLevel.Investigating)
+                || __instance.Target.CrimeData.CurrentPursuitLevel != PursuitLevelType.Investigating)
             {
                 return;
             }

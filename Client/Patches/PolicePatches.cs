@@ -3,10 +3,12 @@ using System.Collections;
 using HarmonyLib;
 #if IL2CPP
 using Il2CppInterop.Runtime;
+using Il2CppScheduleOne.Law;
 using Il2CppScheduleOne.PlayerScripts;
 using Il2CppScheduleOne.Police;
 using Il2CppScheduleOne.Vision;
 #else
+using ScheduleOne.Law;
 using ScheduleOne.PlayerScripts;
 using ScheduleOne.Police;
 using ScheduleOne.Vision;
@@ -22,6 +24,13 @@ namespace DedicatedServerMod.Client.Patches
     [HarmonyPatch]
     internal static class PolicePatches
     {
+#if !IL2CPP
+        // The publicizer exposes both the event and its backing field as onPursuitLevelChange,
+        // so Mono reads the delegate through a field ref instead of the ambiguous member name.
+        private static readonly AccessTools.FieldRef<PlayerCrimeData, Action<EPursuitLevel, EPursuitLevel>> PursuitLevelChangeField =
+            AccessTools.FieldRefAccess<PlayerCrimeData, Action<EPursuitLevel, EPursuitLevel>>("onPursuitLevelChange");
+#endif
+
         private static int _vanillaPursuitTransitionDepth;
 
         internal static void Initialize()
@@ -72,8 +81,8 @@ namespace DedicatedServerMod.Client.Patches
             {
                 if (!DedicatedRuntimeContext.IsActive
                     || !FishNet.InstanceFinder.IsClient
-                    || __instance?.Player == null
-                    || !__instance.Player.IsOwner)
+                    || __instance?._player == null
+                    || !__instance._player.IsOwner)
                 {
                     return;
                 }
@@ -113,11 +122,11 @@ namespace DedicatedServerMod.Client.Patches
         [HarmonyPrefix]
         private static void PlayerCrimeDataPursuitSyncAccessorPrefix(
             PlayerCrimeData __instance,
-            out PlayerCrimeData.EPursuitLevel __state)
+            out EPursuitLevel __state)
         {
             __state = __instance != null
                 ? __instance.CurrentPursuitLevel
-                : PlayerCrimeData.EPursuitLevel.None;
+                : EPursuitLevel.None;
         }
 
         [HarmonyPatch(
@@ -127,14 +136,14 @@ namespace DedicatedServerMod.Client.Patches
         [HarmonyPostfix]
         private static void PlayerCrimeDataPursuitSyncAccessorPostfix(
             PlayerCrimeData __instance,
-            PlayerCrimeData.EPursuitLevel __state)
+            EPursuitLevel __state)
         {
             if (_vanillaPursuitTransitionDepth != 0 || !IsLocalClientCrimeData(__instance))
             {
                 return;
             }
 
-            PlayerCrimeData.EPursuitLevel currentLevel = __instance.CurrentPursuitLevel;
+            EPursuitLevel currentLevel = __instance.CurrentPursuitLevel;
             if (__state == currentLevel)
             {
                 return;
@@ -147,35 +156,39 @@ namespace DedicatedServerMod.Client.Patches
         {
             return DedicatedRuntimeContext.IsActive
                 && FishNet.InstanceFinder.IsClient
-                && crimeData?.Player != null
-                && crimeData.Player.IsOwner;
+                && crimeData?._player != null
+                && crimeData._player.IsOwner;
         }
 
         private static void ApplyLocalPursuitTransition(
             PlayerCrimeData crimeData,
-            PlayerCrimeData.EPursuitLevel previousLevel,
-            PlayerCrimeData.EPursuitLevel currentLevel)
+            EPursuitLevel previousLevel,
+            EPursuitLevel currentLevel)
         {
-            if (currentLevel != PlayerCrimeData.EPursuitLevel.None)
+            if (currentLevel != EPursuitLevel.None)
             {
                 crimeData.BodySearchPending = false;
             }
 
-            if (previousLevel == PlayerCrimeData.EPursuitLevel.None
-                && currentLevel != PlayerCrimeData.EPursuitLevel.None)
+            if (previousLevel == EPursuitLevel.None
+                && currentLevel != EPursuitLevel.None)
             {
                 crimeData.TimeSincePursuitStart = 0f;
                 crimeData.TimeSinceSighted = 0f;
             }
 
-            if (previousLevel != PlayerCrimeData.EPursuitLevel.None
-                && currentLevel == PlayerCrimeData.EPursuitLevel.None)
+            if (previousLevel != EPursuitLevel.None
+                && currentLevel == EPursuitLevel.None)
             {
                 crimeData.ClearCrimes();
             }
 
             crimeData.CurrentPursuitLevelDuration = 0f;
+#if IL2CPP
             crimeData.onPursuitLevelChange?.Invoke(previousLevel, currentLevel);
+#else
+            PursuitLevelChangeField(crimeData)?.Invoke(previousLevel, currentLevel);
+#endif
             ReconcileWantedState(crimeData);
             DebugLog.Debug(
                 $"PolicePatches: Replayed local pursuit transition {previousLevel} -> {currentLevel}.");
@@ -183,13 +196,13 @@ namespace DedicatedServerMod.Client.Patches
 
         private static void ReconcileWantedState(PlayerCrimeData crimeData)
         {
-            if (crimeData.Player.VisualState == null)
+            if (crimeData._player.VisualState == null)
             {
                 return;
             }
 
-            bool shouldHaveWantedState = crimeData.CurrentPursuitLevel != PlayerCrimeData.EPursuitLevel.None;
-            bool hasWantedState = crimeData.Player.VisualState.GetState("Wanted") != null;
+            bool shouldHaveWantedState = crimeData.CurrentPursuitLevel != EPursuitLevel.None;
+            bool hasWantedState = crimeData._player.VisualState.GetState("Wanted") != null;
             if (shouldHaveWantedState == hasWantedState)
             {
                 return;
@@ -197,11 +210,11 @@ namespace DedicatedServerMod.Client.Patches
 
             if (shouldHaveWantedState)
             {
-                crimeData.Player.VisualState.ApplyState("Wanted", EVisualState.Wanted);
+                crimeData._player.VisualState.ApplyState("Wanted", EVisualState.Wanted);
             }
             else
             {
-                crimeData.Player.VisualState.RemoveState("Wanted");
+                crimeData._player.VisualState.RemoveState("Wanted");
             }
 
             DebugLog.Debug($"PolicePatches: Reconciled local wanted state to pursuit level {crimeData.CurrentPursuitLevel}.");
@@ -221,7 +234,7 @@ namespace DedicatedServerMod.Client.Patches
                 || targetPlayer == null
                 || targetPlayer != localPlayer
                 || visionEvent.State.state != EVisualState.Visible
-                || localPlayer.CrimeData.CurrentPursuitLevel != PlayerCrimeData.EPursuitLevel.None
+                || localPlayer.CrimeData.CurrentPursuitLevel != EPursuitLevel.None
                 || localPlayer.CrimeData.BodySearchPending
                 || localPlayer.IsArrested)
             {

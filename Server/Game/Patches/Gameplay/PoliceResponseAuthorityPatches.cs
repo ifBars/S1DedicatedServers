@@ -8,6 +8,7 @@ using DischargeFirearmType = Il2CppScheduleOne.Law.DischargeFirearm;
 using DrugTraffickingType = Il2CppScheduleOne.Law.DrugTrafficking;
 using NpcResponsesPoliceType = Il2CppScheduleOne.Police.NPCResponses_Police;
 using PlayerCrimeDataType = Il2CppScheduleOne.PlayerScripts.PlayerCrimeData;
+using PursuitLevelType = Il2CppScheduleOne.Law.EPursuitLevel;
 using PlayerType = Il2CppScheduleOne.PlayerScripts.Player;
 using PoliceOfficerType = Il2CppScheduleOne.Police.PoliceOfficer;
 using LandVehicleType = Il2CppScheduleOne.Vehicles.LandVehicle;
@@ -23,6 +24,7 @@ using DischargeFirearmType = ScheduleOne.Law.DischargeFirearm;
 using DrugTraffickingType = ScheduleOne.Law.DrugTrafficking;
 using NpcResponsesPoliceType = ScheduleOne.Police.NPCResponses_Police;
 using PlayerCrimeDataType = ScheduleOne.PlayerScripts.PlayerCrimeData;
+using PursuitLevelType = ScheduleOne.Law.EPursuitLevel;
 using PlayerType = ScheduleOne.PlayerScripts.Player;
 using PoliceOfficerType = ScheduleOne.Police.PoliceOfficer;
 using LandVehicleType = ScheduleOne.Vehicles.LandVehicle;
@@ -81,7 +83,7 @@ namespace DedicatedServerMod.Server.Game.Patches.Gameplay
                 && officer.BodySearchBehaviour.TargetPlayer == player;
         }
 
-        internal static void RaisePursuitTo(PlayerType player, PlayerCrimeDataType.EPursuitLevel minimumLevel)
+        internal static void RaisePursuitTo(PlayerType player, PursuitLevelType minimumLevel)
         {
             if (player.CrimeData.CurrentPursuitLevel < minimumLevel)
             {
@@ -136,7 +138,7 @@ namespace DedicatedServerMod.Server.Game.Patches.Gameplay
                 return;
             }
 
-            DedicatedPoliceResponseAuthority.RaisePursuitTo(player, PlayerCrimeDataType.EPursuitLevel.Arresting);
+            DedicatedPoliceResponseAuthority.RaisePursuitTo(player, PursuitLevelType.Arresting);
             DedicatedPoliceResponseAuthority.BeginFootPursuit(officer, player);
         }
     }
@@ -153,7 +155,7 @@ namespace DedicatedServerMod.Server.Game.Patches.Gameplay
             }
 
             player.CrimeData.AddCrime(new DrugTraffickingType());
-            DedicatedPoliceResponseAuthority.RaisePursuitTo(player, PlayerCrimeDataType.EPursuitLevel.Arresting);
+            DedicatedPoliceResponseAuthority.RaisePursuitTo(player, PursuitLevelType.Arresting);
             DedicatedPoliceResponseAuthority.BeginFootPursuit(officer, player);
         }
     }
@@ -170,7 +172,7 @@ namespace DedicatedServerMod.Server.Game.Patches.Gameplay
             }
 
             player.CrimeData.AddCrime(new VandalismType());
-            DedicatedPoliceResponseAuthority.RaisePursuitTo(player, PlayerCrimeDataType.EPursuitLevel.Arresting);
+            DedicatedPoliceResponseAuthority.RaisePursuitTo(player, PursuitLevelType.Arresting);
             DedicatedPoliceResponseAuthority.BeginFootPursuit(officer, player);
         }
     }
@@ -187,7 +189,7 @@ namespace DedicatedServerMod.Server.Game.Patches.Gameplay
             }
 
             player.CrimeData.AddCrime(new TheftType());
-            DedicatedPoliceResponseAuthority.RaisePursuitTo(player, PlayerCrimeDataType.EPursuitLevel.Arresting);
+            DedicatedPoliceResponseAuthority.RaisePursuitTo(player, PursuitLevelType.Arresting);
             DedicatedPoliceResponseAuthority.BeginFootPursuit(officer, player);
         }
     }
@@ -204,7 +206,7 @@ namespace DedicatedServerMod.Server.Game.Patches.Gameplay
             }
 
             player.CrimeData.AddCrime(new TheftType());
-            DedicatedPoliceResponseAuthority.RaisePursuitTo(player, PlayerCrimeDataType.EPursuitLevel.Arresting);
+            DedicatedPoliceResponseAuthority.RaisePursuitTo(player, PursuitLevelType.Arresting);
             DedicatedPoliceResponseAuthority.BeginFootPursuit(officer, player);
         }
     }
@@ -221,7 +223,7 @@ namespace DedicatedServerMod.Server.Game.Patches.Gameplay
             }
 
             player.CrimeData.AddCrime(new BrandishingWeaponType());
-            DedicatedPoliceResponseAuthority.RaisePursuitTo(player, PlayerCrimeDataType.EPursuitLevel.NonLethal);
+            DedicatedPoliceResponseAuthority.RaisePursuitTo(player, PursuitLevelType.NonLethal);
             DedicatedPoliceResponseAuthority.BeginFootPursuit(officer, player);
         }
     }
@@ -238,7 +240,7 @@ namespace DedicatedServerMod.Server.Game.Patches.Gameplay
             }
 
             player.CrimeData.AddCrime(new DischargeFirearmType());
-            DedicatedPoliceResponseAuthority.RaisePursuitTo(player, PlayerCrimeDataType.EPursuitLevel.NonLethal);
+            DedicatedPoliceResponseAuthority.RaisePursuitTo(player, PursuitLevelType.NonLethal);
             DedicatedPoliceResponseAuthority.BeginFootPursuit(officer, player);
         }
     }
@@ -251,7 +253,7 @@ namespace DedicatedServerMod.Server.Game.Patches.Gameplay
             if (!DedicatedPoliceResponseAuthority.TryGetOfficer(__instance, out PoliceOfficerType officer)
                 || !DedicatedPoliceResponseAuthority.ShouldHandle(player, officer)
                 || DedicatedPoliceResponseAuthority.IsPlayerInvalidForPoliceResponse(player)
-                || player.CrimeData.CurrentPursuitLevel == PlayerCrimeDataType.EPursuitLevel.None
+                || player.CrimeData.CurrentPursuitLevel == PursuitLevelType.None
                 || DedicatedPoliceResponseAuthority.IsOfficerAlreadyPursuingPlayer(officer, player))
             {
                 return;
@@ -270,7 +272,7 @@ namespace DedicatedServerMod.Server.Game.Patches.Gameplay
             if (!DedicatedPoliceResponseAuthority.TryGetOfficer(__instance, out PoliceOfficerType officer)
                 || !DedicatedPoliceResponseAuthority.ShouldHandle(player, officer)
                 || DedicatedPoliceResponseAuthority.IsPlayerInvalidForPoliceResponse(player)
-                || player.CrimeData.CurrentPursuitLevel != PlayerCrimeDataType.EPursuitLevel.None
+                || player.CrimeData.CurrentPursuitLevel != PursuitLevelType.None
                 || player.CrimeData.BodySearchPending
                 || DedicatedPoliceResponseAuthority.IsOfficerAlreadySearchingPlayer(officer, player))
             {
@@ -293,7 +295,7 @@ namespace DedicatedServerMod.Server.Game.Patches.Gameplay
             }
 
             player.CrimeData.AddCrime(new ViolatingCurfewType());
-            DedicatedPoliceResponseAuthority.RaisePursuitTo(player, PlayerCrimeDataType.EPursuitLevel.Arresting);
+            DedicatedPoliceResponseAuthority.RaisePursuitTo(player, PursuitLevelType.Arresting);
             DedicatedPoliceResponseAuthority.BeginCurfewPursuit(officer, player);
         }
     }
@@ -311,9 +313,9 @@ namespace DedicatedServerMod.Server.Game.Patches.Gameplay
             }
 
             player.CrimeData.AddCrime(new VehicularAssaultType());
-            if (player.CrimeData.CurrentPursuitLevel == PlayerCrimeDataType.EPursuitLevel.None)
+            if (player.CrimeData.CurrentPursuitLevel == PursuitLevelType.None)
             {
-                player.CrimeData.SetPursuitLevel(PlayerCrimeDataType.EPursuitLevel.NonLethal);
+                player.CrimeData.SetPursuitLevel(PursuitLevelType.NonLethal);
             }
             else
             {

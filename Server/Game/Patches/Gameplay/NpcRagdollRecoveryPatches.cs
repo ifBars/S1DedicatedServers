@@ -60,12 +60,12 @@ namespace DedicatedServerMod.Server.Game.Patches.Gameplay
             {
                 __instance.DeactivateRagdoll();
                 DebugLog.Info(
-                    $"Recovered conscious NPC '{npc.FullName}' after headless ragdoll physics remained unsettled " +
+                    $"Recovered conscious NPC '{npc.LongDisplayName}' after headless ragdoll physics remained unsettled " +
                     $"for {elapsedSeconds:F1}s.");
             }
             catch (Exception ex)
             {
-                DebugLog.Warning($"Failed to recover unsettled NPC ragdoll '{npc.FullName}': {ex.Message}");
+                DebugLog.Warning($"Failed to recover unsettled NPC ragdoll '{npc.LongDisplayName}': {ex.Message}");
             }
         }
 
@@ -101,7 +101,7 @@ namespace DedicatedServerMod.Server.Game.Patches.Gameplay
                 {
                     EligibilityFailures.Add(movement, new EligibilityFailureState());
                     DebugLog.Warning(
-                        $"Could not evaluate ragdoll recovery eligibility for '{npc.FullName}': {ex.Message}");
+                        $"Could not evaluate ragdoll recovery eligibility for '{npc.LongDisplayName}': {ex.Message}");
                 }
 
                 return false;
