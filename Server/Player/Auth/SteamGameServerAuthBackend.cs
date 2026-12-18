@@ -391,11 +391,17 @@ namespace DedicatedServerMod.Server.Player.Auth
                 if (_ownsGameServerLogin)
                 {
                     SteamGameServer.LogOff();
+                    DebugLog.AuthenticationDebug("Steam game server logged off");
                 }
 
+                // This backend only shuts down while the server process exits. The native
+                // SteamGameServer_Shutdown teardown faults under Wine inside
+                // sechost!I_ScUnregisterDeviceNotification and leaves the process hung in winedbg
+                // (issue #96). LogOff above already takes the server off Steam, and process exit
+                // releases the remaining game server state on every platform.
                 if (_ownsGameServerInitialization)
                 {
-                    GameServer.Shutdown();
+                    DebugLog.AuthenticationDebug("Leaving Steam game server teardown to process exit");
                 }
             }
             catch (Exception ex)
