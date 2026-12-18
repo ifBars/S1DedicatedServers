@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.Serialization;
 using DedicatedServerMod.Server.Game.Patches.Common;
+using DedicatedServerMod.Utils;
 using HarmonyLib;
 #if IL2CPP
 using Il2CppInterop.Runtime;
@@ -195,6 +196,80 @@ namespace DedicatedServerMod.Server.Game.Patches.Gameplay
         internal static void NotifySurfaceChanged(SpraySurfaceType surface)
         {
             DrawingChangedMethod?.Invoke(surface, null);
+        }
+
+        /// <summary>
+        /// Records an undo checkpoint from stroke and paint counters instead of texture snapshots.
+        /// </summary>
+        internal static void RecordHistory(DrawingType drawing)
+        {
+            int nextIndex = (drawing.HistoryIndex + 1 + MaxUndoStates) % MaxUndoStates;
+            SetHistoryIndex(drawing, nextIndex);
+            GetPaintedPixelHistory(drawing)[nextIndex] = drawing.PaintedPixelCount;
+            GetStrokeHistory(drawing)[nextIndex] = GetStrokes(drawing).Count;
+            SetHistoryCount(drawing, Math.Min(drawing.HistoryCount + 1, MaxUndoStates));
+        }
+
+        /// <summary>
+        /// Rolls the headless drawing back to its latest checkpoint.
+        /// </summary>
+        /// <returns><see langword="true"/> when a checkpoint was applied.</returns>
+        internal static bool ApplyUndo(DrawingType drawing)
+        {
+            if (drawing.HistoryCount <= 0 || drawing.HistoryIndex < 0)
+            {
+                return false;
+            }
+
+            int historyIndex = drawing.HistoryIndex;
+            drawing.PaintedPixelCount = GetPaintedPixelHistory(drawing)[historyIndex];
+
+            StrokeListType strokes = GetStrokes(drawing);
+            int targetStrokeCount = GetStrokeHistory(drawing)[historyIndex];
+            if (targetStrokeCount < strokes.Count)
+            {
+                strokes.RemoveRange(targetStrokeCount, strokes.Count - targetStrokeCount);
+            }
+
+            SetHistoryIndex(drawing, (historyIndex - 1 + MaxUndoStates) % MaxUndoStates);
+            SetHistoryCount(drawing, drawing.HistoryCount - 1);
+            return true;
+        }
+
+        /// <summary>
+        /// Applies the surface's request-id de-duplication exactly like the game's RPC logic.
+        /// </summary>
+        /// <returns><see langword="true"/> when the request is new and should be applied.</returns>
+        internal static bool TryConsumeRequest(SpraySurfaceType surface, int requestId)
+        {
+            var pastRequestIds = surface.pastRequestIDs;
+            if (pastRequestIds.Contains(requestId))
+            {
+                return false;
+            }
+
+            pastRequestIds.Add(requestId);
+            return true;
+        }
+
+        /// <summary>
+        /// Resolves a generated FishNet RPC logic method by its stable name prefix and single <see cref="int"/> parameter.
+        /// </summary>
+        internal static MethodBase FindRequestRpcLogic(string namePrefix)
+        {
+            foreach (MethodInfo method in typeof(SpraySurfaceType).GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+            {
+                ParameterInfo[] parameters = method.GetParameters();
+                if (method.Name.StartsWith(namePrefix, StringComparison.Ordinal)
+                    && parameters.Length == 1
+                    && parameters[0].ParameterType == typeof(int))
+                {
+                    return method;
+                }
+            }
+
+            DebugLog.Warning($"Headless graffiti patch target not found: {typeof(SpraySurfaceType).Name}.{namePrefix}*(int)");
+            return null;
         }
 
         private static MemberInfo FindFieldOrProperty(Type type, string name)
@@ -442,11 +517,7 @@ namespace DedicatedServerMod.Server.Game.Patches.Gameplay
                 return true;
             }
 
-            int nextIndex = (__instance.HistoryIndex + 1 + 10) % 10;
-            HeadlessGraffitiPatchState.SetHistoryIndex(__instance, nextIndex);
-            HeadlessGraffitiPatchState.GetPaintedPixelHistory(__instance)[nextIndex] = __instance.PaintedPixelCount;
-            HeadlessGraffitiPatchState.GetStrokeHistory(__instance)[nextIndex] = HeadlessGraffitiPatchState.GetStrokes(__instance).Count;
-            HeadlessGraffitiPatchState.SetHistoryCount(__instance, Math.Min(__instance.HistoryCount + 1, 10));
+            HeadlessGraffitiPatchState.RecordHistory(__instance);
             return false;
         }
     }
@@ -500,24 +571,117 @@ namespace DedicatedServerMod.Server.Game.Patches.Gameplay
                 return true;
             }
 
-            if (__instance.HistoryCount <= 0 || __instance.HistoryIndex < 0)
+            if (HeadlessGraffitiPatchState.ApplyUndo(__instance))
+            {
+                HeadlessGraffitiPatchState.NotifyTextureChanged(__instance);
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Records undo checkpoints for client paint strokes at the RPC boundary on dedicated servers.
+    /// </summary>
+    /// <remarks>
+    /// IL2CPP inlines <c>Drawing.AddTextureToHistory</c> into this RPC logic, so the drawing-level prefix never runs
+    /// there and the server tried to allocate a <c>Texture2DArray</c>, which fails under <c>-nographics</c> and made
+    /// FishNet kick the painting client (issue #95).
+    /// </remarks>
+    [HarmonyPatch]
+    internal static class SpraySurfaceAddTextureToHistoryRpcHeadlessPatches
+    {
+        private static MethodBase _targetMethod;
+
+        private static bool Prepare()
+        {
+            _targetMethod = HeadlessGraffitiPatchState.FindRequestRpcLogic("RpcLogic___AddTextureToHistory_Client_");
+            return _targetMethod != null;
+        }
+
+        private static MethodBase TargetMethod()
+        {
+            return _targetMethod;
+        }
+
+        private static bool Prefix(SpraySurfaceType __instance, int requestID)
+        {
+            if (!HeadlessGraffitiPatchState.ShouldUseHeadlessDrawing())
+            {
+                return true;
+            }
+
+            if (!HeadlessGraffitiPatchState.TryConsumeRequest(__instance, requestID))
             {
                 return false;
             }
 
-            int historyIndex = __instance.HistoryIndex;
-            __instance.PaintedPixelCount = HeadlessGraffitiPatchState.GetPaintedPixelHistory(__instance)[historyIndex];
-
-            StrokeListType strokes = HeadlessGraffitiPatchState.GetStrokes(__instance);
-            int targetStrokeCount = HeadlessGraffitiPatchState.GetStrokeHistory(__instance)[historyIndex];
-            if (targetStrokeCount < strokes.Count)
+            __instance.EnsureDrawingExists();
+            DrawingType drawing = HeadlessGraffitiPatchState.GetDrawing(__instance);
+            if (HeadlessGraffitiPatchState.IsHeadless(drawing))
             {
-                strokes.RemoveRange(targetStrokeCount, strokes.Count - targetStrokeCount);
+                HeadlessGraffitiPatchState.RecordHistory(drawing);
+            }
+            else
+            {
+                drawing?.AddTextureToHistory();
             }
 
-            HeadlessGraffitiPatchState.SetHistoryIndex(__instance, (historyIndex - 1 + 10) % 10);
-            HeadlessGraffitiPatchState.SetHistoryCount(__instance, __instance.HistoryCount - 1);
-            HeadlessGraffitiPatchState.NotifyTextureChanged(__instance);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Applies client undo requests at the RPC boundary on dedicated servers.
+    /// </summary>
+    /// <remarks>
+    /// IL2CPP inlines <c>Drawing.Undo</c> into this RPC logic, which bypasses the drawing-level prefix and would
+    /// allocate the history <c>Texture2DArray</c> on the headless server.
+    /// </remarks>
+    [HarmonyPatch]
+    internal static class SpraySurfaceUndoRpcHeadlessPatches
+    {
+        private static MethodBase _targetMethod;
+
+        private static bool Prepare()
+        {
+            _targetMethod = HeadlessGraffitiPatchState.FindRequestRpcLogic("RpcLogic___Undo_Client_");
+            return _targetMethod != null;
+        }
+
+        private static MethodBase TargetMethod()
+        {
+            return _targetMethod;
+        }
+
+        private static bool Prefix(SpraySurfaceType __instance, int requestID)
+        {
+            if (!HeadlessGraffitiPatchState.ShouldUseHeadlessDrawing())
+            {
+                return true;
+            }
+
+            if (!HeadlessGraffitiPatchState.TryConsumeRequest(__instance, requestID))
+            {
+                return false;
+            }
+
+            DrawingType drawing = HeadlessGraffitiPatchState.GetDrawing(__instance);
+            if (drawing == null)
+            {
+                return false;
+            }
+
+            if (HeadlessGraffitiPatchState.IsHeadless(drawing))
+            {
+                HeadlessGraffitiPatchState.ApplyUndo(drawing);
+            }
+            else
+            {
+                drawing.Undo();
+            }
+
+            HeadlessGraffitiPatchState.NotifySurfaceChanged(__instance);
             return false;
         }
     }
