@@ -1,7 +1,7 @@
 ---
 name: Feature Request
 about: Suggest a new feature for DedicatedServerMod
-title: '[FEATURE] '
+title: ''
 labels: enhancement
 assignees: ''
 ---

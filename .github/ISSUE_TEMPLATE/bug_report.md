@@ -1,7 +1,7 @@
 ---
 name: Bug Report
 about: Report a bug or issue with DedicatedServerMod
-title: '[BUG] '
+title: ''
 labels: bug
 assignees: ''
 ---
