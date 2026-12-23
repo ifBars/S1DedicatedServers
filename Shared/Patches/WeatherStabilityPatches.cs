@@ -82,6 +82,19 @@ namespace DedicatedServerMod.Shared.Patches
     [HarmonyPatch(typeof(WheelType), nameof(WheelType.OnWeatherChange))]
     internal static class WheelOnWeatherChangePatches
     {
+        /// <summary>
+        /// Copies the stored wheel settings to the wheel collider. Since 0.4.8 the game only does this at the end of
+        /// <c>Wheel.OnWeatherChange</c> and on handbrake changes, so skipping the native method must still do it.
+        /// </summary>
+        private static void ApplyFriction(WheelType wheel, LandVehicleType ownVehicle)
+        {
+            // The native method reads the wheel's own vehicle field, which can still be missing here.
+            if (ownVehicle != null)
+            {
+                wheel.ApplyFriction();
+            }
+        }
+
 #if IL2CPP
         private static float GetRainyBlend(object newConditions)
         {
@@ -127,6 +140,7 @@ namespace DedicatedServerMod.Shared.Patches
             if (newConditions == null)
             {
                 __instance._settings = resolvedSettings;
+                ApplyFriction(__instance, __instance.vehicle);
                 WeatherStabilityLog.WarningOnce(
                     "wheel-null-weather-conditions",
                     "Wheel.OnWeatherChange received null weather conditions; keeping default wheel settings.");
@@ -158,6 +172,7 @@ namespace DedicatedServerMod.Shared.Patches
             }
 
             __instance._settings = resolvedSettings;
+            ApplyFriction(__instance, __instance.vehicle);
             return false;
         }
 #else
@@ -182,6 +197,7 @@ namespace DedicatedServerMod.Shared.Patches
             if (newConditions == null)
             {
                 ____settings = resolvedSettings;
+                ApplyFriction(__instance, ___vehicle);
                 WeatherStabilityLog.WarningOnce(
                     "wheel-null-weather-conditions",
                     "Wheel.OnWeatherChange received null weather conditions; keeping default wheel settings.");
@@ -212,6 +228,7 @@ namespace DedicatedServerMod.Shared.Patches
             }
 
             ____settings = resolvedSettings;
+            ApplyFriction(__instance, ___vehicle);
             return false;
         }
 #endif
