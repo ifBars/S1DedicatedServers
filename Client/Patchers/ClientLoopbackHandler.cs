@@ -35,7 +35,7 @@ namespace DedicatedServerMod.Client.Patchers
         {
             try
             {
-                SetupPlayerSpawnHooks();
+                EnsurePlayerSpawnHooks();
                 DebugLog.StartupDebug("ClientLoopbackHandler initialized");
             }
             catch (Exception ex)
@@ -44,10 +44,15 @@ namespace DedicatedServerMod.Client.Patchers
             }
         }
 
-        private void SetupPlayerSpawnHooks()
+        /// <summary>
+        /// Subscribes the loopback check to <c>Player.onPlayerSpawned</c>. Safe to call repeatedly.
+        /// </summary>
+        /// <remarks>
+        /// Game 0.4.8 clears <c>Player.onPlayerSpawned</c> in <c>LoadManager.CleanUp</c>, which runs on every
+        /// native load and on the dedicated join, so the join sequence re-subscribes after its cleanup step.
+        /// </remarks>
+        internal void EnsurePlayerSpawnHooks()
         {
-            if (eventHooksSetup) return;
-
             try
             {
 #if IL2CPP

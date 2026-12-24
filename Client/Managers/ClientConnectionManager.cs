@@ -69,7 +69,7 @@ namespace DedicatedServerMod.Client.Managers
 {
     /// <summary>
     /// Manages the dedicated server client join sequence, mirroring the native
-    /// LoadManager.LoadAsClient flow step-by-step. See <see cref="NativeInvariants"/>
+    /// LoadManager.JoinGame flow step-by-step. See <see cref="NativeInvariants"/>
     /// for the full contract this class must satisfy.
     /// </summary>
     public sealed class ClientConnectionManager
@@ -77,9 +77,6 @@ namespace DedicatedServerMod.Client.Managers
         private static string _targetServerIP = "localhost";
         private static int _targetServerPort = 38465;
         private static bool _isTugboatMode = false;
-
-        private static readonly MethodInfo CleanUpMethod =
-            typeof(LoadManager).GetMethod("CleanUp", BindingFlags.NonPublic | BindingFlags.Instance);
 
         private bool _worldLoadCompleted;
         private bool _authSucceeded;
@@ -166,7 +163,7 @@ namespace DedicatedServerMod.Client.Managers
 
         /// <summary>
         /// Entry point: begins the full dedicated server join sequence.
-        /// Mirrors native LoadManager.LoadAsClient steps 1-16.
+        /// Mirrors native LoadManager.JoinGame.
         /// </summary>
         public void StartDedicatedConnection()
         {
@@ -196,8 +193,8 @@ namespace DedicatedServerMod.Client.Managers
         }
 
         /// <summary>
-        /// Full client join coroutine mirroring LoadManager.LoadAsClient (lines 642-727).
-        /// Each step is annotated with the corresponding native source line.
+        /// Full client join coroutine mirroring LoadManager.JoinGame (game 0.4.8).
+        /// Each step is annotated with the corresponding native step.
         /// </summary>
         private IEnumerator ClientLoadSequence(long joinAttemptId)
         {
@@ -223,11 +220,13 @@ namespace DedicatedServerMod.Client.Managers
                 yield break;
             }
 
-            // --- Step 1 (native 644-656): If game already loaded, exit to menu first ---
+            // --- Step 1: If game already loaded, exit to menu first ---
+            // Native JoinGame passes stayInLobby: true because it is entered from a Steam lobby join.
+            // A dedicated join is not a lobby join, so keep the pre-0.4.8 behavior of leaving the lobby.
             if (loadManager.IsGameLoaded)
             {
                 timeline.Mark("ExitToMenu");
-                loadManager.ExitToMenu();
+                loadManager.ExitToMenu(stayInLobby: false);
                 float exitTimeout = 15f;
                 float exitElapsed = 0f;
                 while (exitElapsed < exitTimeout &&
@@ -248,29 +247,30 @@ namespace DedicatedServerMod.Client.Managers
                 yield break;
             }
 
-            // --- Step 2 (native 659-664): Initialize load state ---
+            // --- Step 2: Initialize load state ---
+            // Native 0.4.8 starts a join in WaitingForAuth and moves to LoadingScene once the transport is up.
             timeline.Mark("InitLoadState");
             loadManager.ActiveSaveInfo = null;
             loadManager.IsLoading = true;
             loadManager.TimeSinceGameLoaded = 0f;
             loadManager.LoadedGameFolderPath = string.Empty;
-            loadManager.LoadStatus = LoadManager.ELoadStatus.LoadingScene;
+            loadManager.LoadStatus = ELoadStatus.WaitingForAuth;
 
-            // --- Step 3 (native 665): Open loading screen ---
+            // --- Step 3: Open loading screen ---
             if (Singleton<LoadingScreen>.InstanceExists)
                 Singleton<LoadingScreen>.Instance.Open();
 
-            // --- Step 5 (native 667-669): Pre-scene change event ---
+            // --- Step 5: Pre-scene change event ---
             // Fires SaveManager.Clean, ProductManager.Clean, NPCManager, etc.
             timeline.Mark("onPreSceneChange");
             loadManager.onPreSceneChange?.Invoke();
 
-            // --- Step 6 (native 671): CleanUp ---
-            // Clears GUIDManager, Quest lists, PlayerList, staggeredReplicators, etc.
+            // --- Step 6: CleanUp ---
+            // Clears GUIDManager, Quest lists, PlayerList, player spawn delegates, etc.
             timeline.Mark("CleanUp");
-            RunLoadManagerCleanUp(loadManager);
+            ClearCriticalLoadState();
 
-            // --- Step 7 (native 672-680): Configure transport and set timeout ---
+            // --- Step 7: Configure transport and set timeout ---
             timeline.Mark("ConfigureTransport");
             if (!ConfigureAndStartTransport())
             {
@@ -278,8 +278,13 @@ namespace DedicatedServerMod.Client.Managers
                 yield break;
             }
 
-            // --- Step 9 (native 692): Register player spawn handler ---
-            // Must be AFTER CleanUp which clears Player.onLocalPlayerSpawned.
+            // S1DS does not block on a Steam auth handshake here; its own auth and mod verification
+            // finish after the world loads (see ShouldBlockLoadingScreenClose).
+            loadManager.LoadStatus = ELoadStatus.LoadingScene;
+
+            // --- Step 9: Register player spawn handlers ---
+            // Must be AFTER CleanUp, which clears Player.onLocalPlayerSpawned and Player.onPlayerSpawned.
+            ClientBootstrap.Instance?.LoopbackHandler?.EnsurePlayerSpawnHooks();
 #if MONO
             Player.onLocalPlayerSpawned = (Action)Delegate.Combine(
                 Player.onLocalPlayerSpawned, new Action(OnLocalPlayerSpawned));
@@ -288,7 +293,7 @@ namespace DedicatedServerMod.Client.Managers
             Player.onLocalPlayerSpawned += new Action(OnLocalPlayerSpawned);
 #endif
 
-            // --- Step 10 (native 693): Wait for Main scene ---
+            // --- Step 10: Wait for Main scene ---
             // FishNet syncs the scene from the server as part of connection.
             timeline.Mark("WaitForMainScene");
             float sceneTimeout = 30f;
@@ -329,12 +334,12 @@ namespace DedicatedServerMod.Client.Managers
                 yield break;
             }
 
-            // --- Step 11 (native 695-697): Pre-load event ---
+            // --- Step 11: Pre-load event ---
             timeline.Mark("onPreLoad");
             loadManager.onPreLoad?.Invoke();
 
-            // --- Step 12 (native 699-700): Wait for Player.Local ---
-            loadManager.LoadStatus = LoadManager.ELoadStatus.SpawningPlayer;
+            // --- Step 12: Wait for Player.Local ---
+            loadManager.LoadStatus = ELoadStatus.SpawningPlayer;
             timeline.Mark("WaitForPlayerLocal");
             float playerTimeout = 30f;
             float playerElapsed = 0f;
@@ -362,9 +367,9 @@ namespace DedicatedServerMod.Client.Managers
             }
             timeline.Mark("PlayerLocalSpawned", $"{playerElapsed:F1}s");
 
-            // --- Step 13 (native 702-703): Wait for player data ---
+            // --- Step 13: Wait for player data ---
             // The beta SetPlayerData_Client RPC completes local loading and sets PlayerLoaded.
-            loadManager.LoadStatus = LoadManager.ELoadStatus.LoadingData;
+            loadManager.LoadStatus = ELoadStatus.LoadingData;
             timeline.Mark("WaitForPlayerData");
             float dataWaitStart = Time.realtimeSinceStartup;
             yield return new WaitUntil((System.Func<bool>)(() =>
@@ -384,10 +389,10 @@ namespace DedicatedServerMod.Client.Managers
             }
             timeline.Mark("PlayerDataReceived", $"{(Time.realtimeSinceStartup - dataWaitStart):F1}s");
 
-            // --- Step 14 (native 705-709): Wait for replication ---
+            // --- Step 14: Wait for replication ---
             // ReplicationQueue.ReplicationDoneForLocalPlayer set by TargetRpc from server,
             // or LocalPlayerReplicationTimedOut after 45s.
-            loadManager.LoadStatus = LoadManager.ELoadStatus.Initializing;
+            loadManager.LoadStatus = ELoadStatus.Initializing;
             timeline.Mark("WaitForReplication");
             float replicationWaitStart = Time.realtimeSinceStartup;
             yield return new WaitUntil((System.Func<bool>)(() =>
@@ -413,19 +418,19 @@ namespace DedicatedServerMod.Client.Managers
                 timeline.Mark("ReplicationComplete", $"{(Time.realtimeSinceStartup - replicationWaitStart):F1}s");
             }
 
-            // --- Step 15 (native 711-713): Load complete ---
+            // --- Step 15: Load complete ---
             // Fires ~20 Persistence loaders, ConfigurationReplicator, NPC handlers, etc.
             timeline.Mark("onLoadComplete");
             loadManager.onLoadComplete?.Invoke();
 
-            // --- Step 16 (native 715-720): Finalize ---
+            // --- Step 16: Finalize ---
             yield return new WaitForSeconds(NativeInvariants.POST_LOAD_DELAY_SECONDS);
             if (ShouldAbortJoinSequence(joinAttemptId))
             {
                 yield break;
             }
 
-            loadManager.LoadStatus = LoadManager.ELoadStatus.None;
+            loadManager.LoadStatus = ELoadStatus.None;
             loadManager.IsLoading = false;
             loadManager.IsGameLoaded = true;
             _worldLoadCompleted = true;
@@ -442,37 +447,20 @@ namespace DedicatedServerMod.Client.Managers
             return joinAttemptId != _activeJoinAttemptId || _isReturningToMenu || !IsConnecting;
         }
 
-        private static void RunLoadManagerCleanUp(LoadManager loadManager)
-        {
-            bool reflectedCleanUpSucceeded = false;
-            if (CleanUpMethod != null)
-            {
-                try
-                {
-                    CleanUpMethod.Invoke(loadManager, null);
-                    reflectedCleanUpSucceeded = true;
-                }
-                catch (Exception ex)
-                {
-                    DebugLog.Warning($"LoadManager.CleanUp reflection failed; applying dedicated client cleanup fallback: {ex.Message}");
-                }
-            }
-
-            ClearCriticalLoadState(loadManager);
-
-            if (!reflectedCleanUpSucceeded)
-            {
-                DebugLog.Debug("Applied dedicated client cleanup fallback without native LoadManager.CleanUp.");
-            }
-        }
-
-        private static void ClearCriticalLoadState(LoadManager loadManager)
+        /// <summary>
+        /// Mirrors the private static native <c>LoadManager.CleanUp</c> step by step, so one failing
+        /// step does not skip the rest. Keep this list in sync with the game's CleanUp body.
+        /// </summary>
+        private static void ClearCriticalLoadState()
         {
             TryClearLoadState("GUIDManager.Clear", () => GuidManagerType.Clear());
             TryClearLoadState("Quest.Quests.Clear", () => Quest.Quests.Clear());
             TryClearLoadState("Quest.ActiveQuests.Clear", () => Quest.ActiveQuests.Clear());
             TryClearLoadState("NodeLink.validNodeLinks.Clear", () => NodeLink.validNodeLinks.Clear());
             TryClearLoadState("Player.onLocalPlayerSpawned", () => Player.onLocalPlayerSpawned = null);
+            TryClearLoadState("Player.onPlayerSpawned", () => Player.onPlayerSpawned = null);
+            TryClearLoadState("Player.onPlayerDespawned", () => Player.onPlayerDespawned = null);
+            TryClearLoadState("Player.Local", () => Player.Local = null);
             TryClearLoadState("Player.PlayerList.Clear", () => Player.PlayerList.Clear());
             TryClearLoadState("SupplierLocation.AllLocations.Clear", () => SupplierLocation.AllLocations.Clear());
             TryClearLoadState("Phone.ActiveApp", () => Phone.ActiveApp = null);
@@ -489,10 +477,6 @@ namespace DedicatedServerMod.Client.Managers
             TryClearLoadState("Customer.onCustomerUnlocked", () => Customer.onCustomerUnlocked = null);
             TryClearLoadState("Customer.UnlockedCustomers.Clear", () => Customer.UnlockedCustomers.Clear());
             TryClearLoadState("Customer.LockedCustomers.Clear", () => Customer.LockedCustomers.Clear());
-            TryClearLoadState("LoadManager.staggeredReplicators.Clear", () =>
-            {
-                LoadManager.staggeredReplicators?.Clear();
-            });
             TryClearLoadState("ManagementClipboard_Equippable.ResetHeatmapToggle", () => ManagementClipboard_Equippable.ResetHeatmapToggle());
         }
 
@@ -504,7 +488,7 @@ namespace DedicatedServerMod.Client.Managers
             }
             catch (Exception ex)
             {
-                DebugLog.Warning($"Dedicated client cleanup fallback step '{step}' failed: {ex.Message}");
+                DebugLog.Warning($"Dedicated client cleanup step '{step}' failed: {ex.Message}");
             }
         }
 
@@ -886,7 +870,7 @@ namespace DedicatedServerMod.Client.Managers
                         Singleton<MusicManager>.Instance.StopAndDisableTracks();
                     }
 
-                    loadManager.LoadStatus = LoadManager.ELoadStatus.None;
+                    loadManager.LoadStatus = ELoadStatus.None;
                     loadManager.IsLoading = true;
                     loadManager.IsGameLoaded = false;
                     loadManager.ActiveSaveInfo = null;
@@ -951,7 +935,7 @@ namespace DedicatedServerMod.Client.Managers
                 if (loadManager != null)
                 {
                     loadManager.IsLoading = false;
-                    loadManager.LoadStatus = LoadManager.ELoadStatus.None;
+                    loadManager.LoadStatus = ELoadStatus.None;
                 }
 
                 if (isFailure && !string.IsNullOrWhiteSpace(popupReason) && Singleton<MainMenuPopup>.InstanceExists)

@@ -446,6 +446,12 @@ jobs:
         shell: pwsh
         run: |
           $version = $env:RELEASE_VERSION
+          $curatedNotes = ".github/release-notes/$version.md"
+          if (Test-Path $curatedNotes) {
+            Copy-Item $curatedNotes 'release_notes.md'
+            exit 0
+          }
+
           $lastTag = (git for-each-ref refs/tags --sort=-creatordate --format='%(refname:strip=2)' | Select-Object -First 1)
 
           if ($lastTag) {
