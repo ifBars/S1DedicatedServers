@@ -193,6 +193,6 @@ Live game testing is not available in CI and is not a publication prerequisite.
 Record it as not performed unless separately verified. In particular, stub-based
 console tests cannot detect native IL2CPP getter bypass or Unity focus callbacks.
 Local console checks should use the actual input action, not directly invoke the
-getter or `SetIsOpen`, and cover open/close/reopen, denied and revoked permissions,
+getter or `Open`/`Close`, and cover open/close/reopen, denied and revoked permissions,
 pause and reconnect on both runtimes. An open investigation is a tracking item,
 not an automatic release veto or a confirmed defect.

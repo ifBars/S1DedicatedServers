@@ -34,7 +34,14 @@ namespace DedicatedServerMod.Client.Patches
                 pauseMenu != null && !pauseMenu.IsPaused &&
                 (__instance.canvas.enabled || AdminStatusManager.CanOpenConsole()))
             {
-                __instance.SetIsOpen(!__instance.canvas.enabled);
+                if (__instance.canvas.enabled)
+                {
+                    __instance.Close();
+                }
+                else
+                {
+                    __instance.Open();
+                }
             }
 
             if (__instance.canvas.enabled)
