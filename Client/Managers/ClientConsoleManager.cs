@@ -246,7 +246,6 @@ namespace DedicatedServerMod.Client.Managers
                 container.SetActive(true);
                 inputField.SetTextWithoutNotify("");
                 PlayerSingleton<PlayerCamera>.Instance.AddActiveUIElement(__instance.name);
-                GameInput.IsTyping = true;
 
                 // Focus the input field
                 MelonCoroutines.Start(FocusInputField(inputField));
