@@ -44,7 +44,8 @@ namespace Il2CppScheduleOne.UI
         internal InputReference ToggleConsoleReference = new InputReference();
         internal int ToggleCalls;
         internal int HistoryCalls;
-        internal void SetIsOpen(bool open) { ToggleCalls++; canvas.enabled = open; }
+        internal void Open() { ToggleCalls++; canvas.enabled = true; }
+        internal void Close() { ToggleCalls++; canvas.enabled = false; }
         internal void UpdateCommandHistory() { HistoryCalls++; }
     }
 }

@@ -70,8 +70,8 @@ namespace DedicatedServerMod.Client.Managers
                 // Patch the ConsoleUI enabled property getter.
                 PatchConsoleEnabled();
                 
-                // Patch ConsoleUI.SetIsOpen method
-                PatchConsoleSetIsOpen();
+                // Patch ConsoleUI.Open method
+                PatchConsoleOpen();
                 
                 // Patch Console.SubmitCommand to ensure client admin permissions are checked
                 PatchConsoleSubmitCommand();
@@ -114,24 +114,25 @@ namespace DedicatedServerMod.Client.Managers
         }
 
         /// <summary>
-        /// Patch the SetIsOpen method to allow admin console opening
+        /// Patches ConsoleUI.Open to enforce console access and to allow permitted players to open the console.
         /// </summary>
-        private void PatchConsoleSetIsOpen()
+        private void PatchConsoleOpen()
         {
-            var consoleUIType = typeof(ConsoleUI);
-            var setIsOpenMethod = consoleUIType.GetMethod("SetIsOpen", 
+            var openMethod = typeof(ConsoleUI).GetMethod(nameof(ConsoleUI.Open),
                 BindingFlags.Public | BindingFlags.Instance);
-            
-            if (setIsOpenMethod != null)
+
+            if (openMethod != null)
             {
-                var prefixMethod = typeof(ClientConsoleManager).GetMethod(nameof(ConsoleSetIsOpenPrefix), 
+                var prefixMethod = typeof(ClientConsoleManager).GetMethod(nameof(ConsoleOpenPrefix),
                     BindingFlags.Static | BindingFlags.NonPublic);
-                harmony.Patch(setIsOpenMethod, new HarmonyMethod(prefixMethod));
-                DebugLog.StartupDebug("Patched ConsoleUI.SetIsOpen");
+                var postfixMethod = typeof(ClientConsoleManager).GetMethod(nameof(ConsoleOpenPostfix),
+                    BindingFlags.Static | BindingFlags.NonPublic);
+                harmony.Patch(openMethod, new HarmonyMethod(prefixMethod), new HarmonyMethod(postfixMethod));
+                DebugLog.StartupDebug("Patched ConsoleUI.Open");
             }
             else
             {
-                DebugLog.Error("Could not find ConsoleUI.SetIsOpen method");
+                DebugLog.Error("Could not find ConsoleUI.Open method");
             }
         }
 
@@ -186,62 +187,72 @@ namespace DedicatedServerMod.Client.Managers
         }
 
         /// <summary>
-        /// Harmony prefix for ConsoleUI.SetIsOpen method
-        /// Ensures admin players can open the console on dedicated servers
+        /// Harmony prefix for ConsoleUI.Open. Keeps the console closed on dedicated servers when the latest
+        /// permission snapshot does not allow opening it.
         /// </summary>
-        private static bool ConsoleSetIsOpenPrefix(ConsoleUI __instance, bool open)
+        private static bool ConsoleOpenPrefix()
         {
             try
             {
-                // On dedicated servers, allow console UI for all clients and manage UI state here
-                if (DedicatedRuntimeContext.IsActive && InstanceFinder.IsClient && !InstanceFinder.IsHost)
+                if (!IsDedicatedClient())
                 {
-                    if (open && !AdminStatusManager.CanOpenConsole())
-                    {
-                        DebugLog.Warning("Console open rejected by latest permission snapshot");
-                        return false;
-                    }
-
-                    if (open)
-                    {
-                        DebugLog.Debug($"Opening console on dedicated server ({AdminStatusManager.GetPermissionInfo()})");
-                    }
-                    
-                    var canvas = __instance.canvas;
-                    var container = __instance.Container;
-                    var inputField = __instance.InputField;
-                    
-                    if (canvas != null && container != null && inputField != null)
-                    {
-                        canvas.enabled = open;
-                        container.gameObject.SetActive(open);
-                        inputField.SetTextWithoutNotify("");
-                        
-                        if (open)
-                        {
-                            PlayerSingleton<PlayerCamera>.Instance.AddActiveUIElement(__instance.name);
-                            GameInput.IsTyping = true;
-                            
-                            // Focus the input field
-                            MelonCoroutines.Start(FocusInputField(inputField));
-                        }
-                        else
-                        {
-                            PlayerSingleton<PlayerCamera>.Instance.RemoveActiveUIElement(__instance.name);
-                            GameInput.IsTyping = false;
-                        }
-                    }
-                    
-                    return false; // Skip original method
+                    return true; // Let original method run for hosts or offline
                 }
 
-                // Let original method run for hosts or offline
+                if (!AdminStatusManager.CanOpenConsole())
+                {
+                    DebugLog.Warning("Console open rejected by latest permission snapshot");
+                    return false;
+                }
+
+                DebugLog.Debug($"Opening console on dedicated server ({AdminStatusManager.GetPermissionInfo()})");
                 return true;
             }
             catch (Exception ex)
             {
-                DebugLog.Error($"Error in ConsoleSetIsOpen patch", ex);
+                DebugLog.Error($"Error in ConsoleOpen prefix", ex);
                 return true; // Let original method run as fallback
+            }
+        }
+
+        /// <summary>
+        /// Harmony postfix for ConsoleUI.Open. Opens the console for permitted dedicated-server clients when the
+        /// game's own method left it closed, as its host check does for remote clients.
+        /// </summary>
+        /// <remarks>
+        /// Since 0.4.9 the console has a <c>MonoState</c>. It is pushed here because closing stays with the game's
+        /// own <c>Close</c>, which leaves that state and resets the UI from there.
+        /// </remarks>
+        private static void ConsoleOpenPostfix(ConsoleUI __instance)
+        {
+            try
+            {
+                if (!IsDedicatedClient() || !AdminStatusManager.CanOpenConsole())
+                {
+                    return;
+                }
+
+                var canvas = __instance.canvas;
+                var container = __instance.Container;
+                var inputField = __instance.InputField;
+                if (canvas == null || container == null || inputField == null || canvas.enabled)
+                {
+                    return;
+                }
+
+                __instance.State.PushToDefaultParent();
+                ConsoleUI.OpenedInstance = __instance;
+                canvas.enabled = true;
+                container.SetActive(true);
+                inputField.SetTextWithoutNotify("");
+                PlayerSingleton<PlayerCamera>.Instance.AddActiveUIElement(__instance.name);
+
+                // Focus the input field
+                MelonCoroutines.Start(FocusInputField(inputField));
+            }
+            catch (Exception ex)
+            {
+                DebugLog.Error($"Error in ConsoleOpen postfix", ex);
             }
         }
 
@@ -282,6 +293,14 @@ namespace DedicatedServerMod.Client.Managers
         #region Helper Methods
 
         /// <summary>
+        /// Gets whether this process is a remote client connected to a dedicated server.
+        /// </summary>
+        private static bool IsDedicatedClient()
+        {
+            return DedicatedRuntimeContext.IsActive && InstanceFinder.IsClient && !InstanceFinder.IsHost;
+        }
+
+        /// <summary>
         /// Coroutine to focus the input field after a frame delay
         /// </summary>
         private static System.Collections.IEnumerator FocusInputField(TMPInputField inputField)
@@ -293,7 +312,7 @@ namespace DedicatedServerMod.Client.Managers
                 yield break;
             }
 
-            // Clearing an already-selected console field invokes ConsoleUI.Deselected and closes it.
+            // Clearing an already-selected console field invokes ConsoleUI.Deselect and closes it.
             eventSystem.SetSelectedGameObject(inputField.gameObject);
             inputField.ActivateInputField();
         }
